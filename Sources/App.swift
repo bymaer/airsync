@@ -80,7 +80,7 @@ struct MenuView: View {
         }
         .controlSize(.large)
         .disabled(!engine.enabled || engine.renderer == nil || engine.calibrating)
-        .help("Plays a few quiet high-pitched chirps and listens with the microphone to line up the Mac and the HomePod.")
+        .help("Plays a few quiet high-pitched chirps and listens with the microphone for a few seconds to line up the Mac and the HomePod. The microphone is only used here, and only after you allow it.")
     }
 
     private var advanced: some View {

@@ -22,8 +22,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>0.2</string>
   <key>LSMinimumSystemVersion</key><string>14.2</string>
   <key>LSUIElement</key><true/>
-  <key>NSAudioCaptureUsageDescription</key><string>AirSync copies Spotify's audio to your Mac speakers, delayed to match your AirPlay speaker.</string>
-  <key>NSMicrophoneUsageDescription</key><string>The microphone is only used during auto-calibration, to hear the test chirps from both speakers.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>AirSync plays the sound of the apps you choose on your Mac speakers, in sync with your AirPlay speaker. The sound stays on this Mac: nothing is saved or sent anywhere.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Only used when you press Sync: AirSync listens for a few seconds to short test chirps from both speakers to line them up. Nothing is saved or sent anywhere.</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$APP"

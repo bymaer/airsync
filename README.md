@@ -65,6 +65,13 @@ For "Open at login", keep the app in `/Applications`:
 ditto AirSync.app /Applications/AirSync.app && open /Applications/AirSync.app
 ```
 
+## Privacy
+
+- **No network code.** AirSync never connects to the internet; audio never leaves your Mac.
+- **System Audio Recording** (asked on first launch) is how macOS lets an app take the sound of other apps. AirSync only passes it to your Mac speakers; nothing is saved.
+- **Microphone** is requested only the first time you press **Sync**, and used only for those few seconds of calibration. If you set the delay by hand, AirSync never touches the microphone.
+- The code is ~1000 lines — read it.
+
 ## Limitations
 
 - macOS only creates the AirPlay device while it is the system output, so the HomePod must be selected there.
