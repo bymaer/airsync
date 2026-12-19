@@ -1,0 +1,38 @@
+name: build
+on:
+  push:
+  pull_request:
+  release:
+    types: [published]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use the newest Xcode (macOS 26 SDK enables bundle-ID taps)
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$X" ]; then sudo xcode-select -s "$X"; fi
+          xcodebuild -version; swift --version
+      - name: Build universal app
+        run: ARCHS="arm64 x86_64" ./build.sh
+      - name: Check binary
+        run: |
+          lipo -info AirSync.app/Contents/MacOS/AirSync
+          codesign --verify --verbose AirSync.app
+      - name: Zip
+        run: ditto -c -k --keepParent AirSync.app AirSync.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AirSync-${{ matrix.os }}
+          path: AirSync.zip
+      - name: Attach to release
+        if: github.event_name == 'release' && matrix.os == 'macos-15'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" AirSync.zip --clobber
