@@ -5,6 +5,9 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: write   # attach AirSync.zip to releases
+
 jobs:
   build:
     strategy:
