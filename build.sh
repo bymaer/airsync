@@ -19,10 +19,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>AirSync</string>
   <key>CFBundleExecutable</key><string>AirSync</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2</string>
+  <key>CFBundleShortVersionString</key><string>0.4.12</string>
   <key>LSMinimumSystemVersion</key><string>14.2</string>
   <key>LSUIElement</key><true/>
-  <key>NSAudioCaptureUsageDescription</key><string>AirSync plays the sound of the apps you choose on your Mac speakers, in sync with your AirPlay speaker. The sound stays on this Mac: nothing is saved or sent anywhere.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>AirSync captures selected apps to play their audio on your local output and chosen AirPlay speaker. No audio is saved.</string>
   <key>NSMicrophoneUsageDescription</key><string>Only used when you press Sync: AirSync listens for a few seconds to short test chirps from both speakers to line them up. Nothing is saved or sent anywhere.</string>
 </dict></plist>
 PLIST

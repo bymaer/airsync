@@ -18,6 +18,7 @@ import CoreAudio
 // No clocks or timestamps are involved (the mic's own latency cancels), and the music on the
 // Mac is untouched because the chirps travel in their own channel.
 
+let chirpPeak: Float = 0.06
 let chirpSeconds = 0.04
 /// Irregular spacing, so a train can't line up with a shifted copy of itself.
 let chirpPattern: [Double] = [0, 0.23, 0.51, 0.74, 1.02, 1.31]
@@ -48,7 +49,7 @@ func runChirpPlayer() -> Never {
     do { try engine.start() } catch { exit(1) }
     node.play()                                      // silent until a train: makes us an audio process
 
-    let chirp = makeChirp(sampleRate: sr, amplitude: 0.8)
+    let chirp = makeChirp(sampleRate: sr, amplitude: chirpPeak)
     let length = Int((chirpPattern.last! + chirpSeconds + 0.1) * sr)
     let buf = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: AVAudioFrameCount(length))!
     buf.frameLength = buf.frameCapacity
@@ -116,6 +117,7 @@ final class MicRecorder {
 /// (7.98 ms at 44.1 kHz) and the HomePod's offset can sit in either of two neighbouring
 /// slots; when both show up we aim for the middle, so the error never exceeds ±4 ms.
 func combine(_ v: [Double]) -> (delay: Double, jitter: Double)? {
+    guard v.count >= 2 else { return nil }
     // Drop stray results (a train disturbed by noise) more than 10 ms from the median.
     let sorted = v.sorted()
     let median = sorted[sorted.count / 2]
@@ -135,7 +137,8 @@ func combine(_ v: [Double]) -> (delay: Double, jitter: Double)? {
 extension Engine {
     /// - Parameter apply: false = measure and log only (used by --monitor).
     func calibrate(apply: Bool = true, trains: Int = 5, done: ((CalibrationResult?) -> Void)? = nil) {
-        guard enabled, renderer != nil, !calibrating else {
+        if direct { if apply { calibrateDirect() }; done?(nil); return }
+        guard enabled, renderer != nil, !localOnly, !calibrating else {
             status = "Play some music first"; done?(nil); return
         }
         AVCaptureDevice.requestAccess(for: .audio) { ok in
@@ -191,7 +194,7 @@ extension Engine {
             guard enabled, renderer?.probe != nil else { finish(nil, "Calibration interrupted"); return }
             guard k < trains else {
                 guard values.count >= 2 else {
-                    finish(nil, "Couldn't hear the speakers — turn them up a bit"); return
+                    finish(nil, "Couldn't hear both speakers. Try a quieter room."); return
                 }
                 guard let (delay, jitter) = combine(values) else {
                     debug("calib values=\(values) inconsistent")
@@ -240,11 +243,11 @@ extension Engine {
 
 // MARK: - Analysis
 
-private struct Analysis { let gapMs: Double; let spreadMs: Double; let confidence: Double; let gaps: [Double] }
+struct Analysis { let gapMs: Double; let spreadMs: Double; let confidence: Double; let gaps: [Double] }
 
 /// Finds the chirp train twice in the recording (Mac copy first, HomePod second) and returns
 /// the gap between them, measured per chirp with sub-sample precision.
-private func analyse(_ x: [Float], sampleRate sr: Double) -> Analysis? {
+func analyse(_ x: [Float], sampleRate sr: Double, tolerateMiss: Bool = false) -> Analysis? {
     let tpl = makeChirp(sampleRate: sr, amplitude: 1)
     guard x.count > tpl.count + Int(sr) else { return nil }
     let outN = x.count - tpl.count + 1
@@ -268,12 +271,20 @@ private func analyse(_ x: [Float], sampleRate sr: Double) -> Analysis? {
     var sorted = env; sorted.sort()
     let median = max(sorted[sorted.count / 2], 1e-9)
 
-    // Train score at start x = weakest chirp (so one loud click can't fake a match).
+    // In direct mode allow one obscured pulse per train. Verify the paired gaps below.
     let pat = chirpPattern.map { Int(($0 * 1000).rounded()) }
     let span = pat.last!
     func local(_ i: Int) -> Float { max(env[max(0, i - 1)], env[i], env[min(env.count - 1, i + 1)]) }
     var score = [Float](repeating: 0, count: max(0, ms - span - 1))
-    for x in 0..<score.count { score[x] = pat.map { local(x + $0) }.min()! }
+    for x in 0..<score.count {
+        var low = Float.infinity, second = Float.infinity
+        for offset in pat {
+            let v = local(x+offset)
+            if v < low { second = low; low = v }
+            else if v < second { second = v }
+        }
+        score[x] = tolerateMiss ? second : low
+    }
     guard let first = score.indices.max(by: { score[$0] < score[$1] }) else { return nil }
     // Second train: best score at least 150 ms away from the first.
     guard let second = score.indices.filter({ abs($0 - first) >= 150 }).max(by: { score[$0] < score[$1] })
@@ -292,9 +303,13 @@ private func analyse(_ x: [Float], sampleRate sr: Double) -> Analysis? {
         let off = d == 0 ? 0 : 0.5 * (y0 - y2) / d
         return (Double(best) + off) / sr * 1000
     }
-    let gaps = pat.map { peak(air + $0) - peak(mac + $0) }
+    let paired = tolerateMiss ? pat.filter {
+        min(local(air+$0),local(mac+$0)) >= 6 * median
+    } : pat
+    guard paired.count >= 5 else { return nil }
+    let gaps = paired.map { peak(air + $0) - peak(mac + $0) }
     let s = gaps.sorted()
-    let gap = (s[2] + s[3]) / 2                              // median of six
+    let gap = (s[(s.count-1)/2] + s[s.count/2]) / 2
     return Analysis(gapMs: gap, spreadMs: s.last! - s.first!, confidence: conf, gaps: gaps)
 }
 

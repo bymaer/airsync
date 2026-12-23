@@ -40,9 +40,25 @@ private func owningApp(pid: pid_t) -> (id: String, name: String)? {
 
 private var nameByID: [String: String] = [:]
 
+// Resolve saved rules even when Launch Services has no registration yet.
+private let installedApps: [String: URL] = {
+    var urls: [String: URL] = [:]
+    for folder in FileManager.default.urls(for: .applicationDirectory, in: [.localDomainMask, .userDomainMask]) {
+        let items = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        for url in items ?? [] where url.pathExtension == "app" {
+            if let id = Bundle(url: url)?.bundleIdentifier { urls[id] = url }
+        }
+    }
+    return urls
+}()
+
+func appURL(_ id: String) -> URL? {
+    NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) ?? installedApps[id]
+}
+
 func appName(_ bundleID: String) -> String {
     if let n = nameByID[bundleID] { return n }
-    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+    if let url = appURL(bundleID) {
         return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
     }
     return bundleID

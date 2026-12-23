@@ -1,150 +1,352 @@
 import SwiftUI
 import AppKit
 import ServiceManagement
+import UniformTypeIdentifiers
+
+// The standalone window stays allocated when closed. Ignore its refresh timer
+// while hidden, minimized or fully covered, including when only the menu is open.
+private final class PanelLocation {
+    weak var view: NSView?
+    var visible: Bool { view?.window?.occlusionState.contains(.visible) == true }
+}
+private struct PanelAnchor: NSViewRepresentable {
+    let location: PanelLocation
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        location.view = v
+        return v
+    }
+    func updateNSView(_ v:NSView,context:Context) { location.view = v }
+}
 
 struct MenuView: View {
     @ObservedObject var engine: Engine
-    @AppStorage("showAdvanced") private var showAdvanced = false
+    @Environment(\.openSettings) private var openSettings
+    @State private var confirmSync = false
+    @State private var sliding = false
+    @State private var location = PanelLocation()
+    @State private var displayedQueue = 0
+    @State private var displayedInfo = ""
+
+    private var synced: Bool { engine.status.hasPrefix("In sync") }
+    private var active: Bool { engine.enabled && engine.renderer != nil && !engine.calibrating }
+    private var state: String {
+        if !engine.enabled { return "Off" }
+        if engine.reconnecting { return "Switching…" }
+        if engine.status == "Waiting for audio" && engine.routing.fallback == .remote && engine.routing.overrides.isEmpty { return "AirPlay only" }
+        if engine.calibrating { return "Listening…" }
+        if synced { return "In sync" }
+        if engine.direct { return engine.sending ? (engine.level > 0.00001 ? "Capturing" : "Waiting") : "Ready" }
+        if !engine.airSelected { return "No AirPlay" }
+        if !active { return "Waiting" }
+        return engine.level > 0.001 ? "Playing" : "Ready"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Text("AirSync").font(.system(size: 19, weight: .bold))
+                Spacer()
+                HStack(spacing: 6) {
+                    Circle().frame(width: 7, height: 7)
+                    Text(state).font(.system(size: 13, weight: .medium))
+                }.foregroundStyle(active ? Color.green : Color.secondary)
+                Toggle("Enable AirSync", isOn: $engine.enabled).labelsHidden().toggleStyle(.switch).tint(.blue)
+            }
+            if !engine.direct && engine.enabled && !engine.airSelected {
+                Button("Choose an AirPlay speaker in Sound…") {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension")!)
+                }.buttonStyle(.link)
+            } else if !["Off", "Ready", "In sync", "Mac only"].contains(engine.status) {
+                Text(engine.status).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            volume(localSymbol, engine.localName, engine.hasLocalVolume, { engine.macVolume }, engine.setMacVolume)
+            if engine.direct {
+                directControls
+            } else {
+                volume("homepod", engine.remoteName, engine.hasAirPlay, { engine.homeVolume }, engine.setHomeVolume)
+            }
+            Button { confirmSync = true } label: {
+                HStack {
+                    if engine.calibrating { ProgressView().controlSize(.small) }
+                    else { Image(systemName: "arrow.triangle.2.circlepath") }
+                    Text(engine.calibrating ? "Listening…" : synced ? "Sync again" : "Sync")
+                }.frame(maxWidth: .infinity)
+            }.controlSize(.large).disabled(!active || engine.localOnly || (!engine.direct && !engine.airSelected))
+                .alert("Calibrate both outputs?", isPresented:$confirmSync) {
+                    Button("Cancel", role:.cancel) {}
+                    Button("Play chirps") { engine.calibrate() }
+                } message: {
+                    Text(engine.direct ? "Remove headphones before starting. Keep both outputs low and near the microphone. High tones may be audible. Music fades down by 24 dB for up to 30 seconds, then returns automatically." : "Remove headphones before starting. Keep both outputs low and near the microphone. High tones may be audible.")
+                }
+                .help("Play short test chirps and listen with the microphone to align both speakers.")
+            Divider()
+            routing.disabled(engine.calibrating)
+            Divider()
+            HStack {
+                Button {
+                    NSApp.activate(ignoringOtherApps: true)
+                    openSettings()
+                } label: { Label("Settings…", systemImage: "gearshape") }
+                .keyboardShortcut(",")
+                Spacer()
+                Button { showPanel(engine) } label: { Image(systemName:"macwindow") }.help("Open in window")
+                Button("Quit AirSync") { engine.enabled = false; NSApp.terminate(nil) }.keyboardShortcut("q")
+            }.buttonStyle(.plain)
+        }
+        .padding(17).frame(width: 374)
+        .background(PanelAnchor(location:location).allowsHitTesting(false))
+        .onAppear { engine.devices = outputDevices(); refresh() }
+        .onChange(of:engine.sending) { _,_ in refresh() }
+        .onReceive(Timer.publish(every: 3, on: .main, in: .common).autoconnect()) { _ in if location.visible { refresh() } }
+    }
+
+    private var localSymbol: String {
+        let name = engine.localName.lowercased()
+        if name.contains("headphone") || name.contains("airpods") { return "headphones" }
+        return name.contains("mac") ? "laptopcomputer" : "hifispeaker.2"
+    }
+
+    private var speakerControls: some View {
+        VStack(spacing: 9) {
+            HStack(spacing: 9) {
+                AirPicker(player: engine.bridge.player)
+                    .frame(width: 38, height: 36)
+                    .disabled(!engine.enabled || engine.reconnecting || engine.calibrating)
+                    .accessibilityLabel("AirPlay speaker and volume")
+                    .help("Use the slider next to your selected speaker. Stop sending before switching speakers.")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(engine.hasAirPlay ? "AirPlay" : "AirPlay volume").fontWeight(.semibold)
+                    Text(engine.enabled ? "← Choose speaker & volume" : "Turn on AirSync to connect")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Button(engine.sending ? "Stop" : "Send") { engine.toggleSend() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!engine.enabled || engine.reconnecting || engine.calibrating)
+            }
+            if engine.hasAirPlay {
+                volume("homepod",engine.remoteName,true,{ engine.homeVolume },engine.setSpeakerVolume)
+                    .disabled(engine.reconnecting || engine.calibrating)
+            }
+            HStack(spacing: 10) {
+                Text("Bass Boost").font(.callout)
+                Slider(value: $engine.bassDB, in: 0...6, step: 1)
+                    .accessibilityLabel("AirPlay bass boost")
+                Button(engine.bassDB == 0 ? "0 dB" : "+\(Int(engine.bassDB)) dB") {
+                    engine.bassDB = 0
+                }.buttonStyle(.plain).monospacedDigit().frame(width: 46)
+                    .help("Reset bass boost to 0 dB")
+            }.disabled(engine.calibrating)
+                .help("Boost low frequencies on the AirPlay copy only. Peaks are limited automatically.")
+            if engine.sending {
+                Divider()
+                HStack {
+                    Text(engine.calibrating ? "Calibration" : engine.formatLabel)
+                        .help("Stereo PCM supplied to the player after Bass Boost. AirPlay may convert it.")
+                    Spacer()
+                    Text(displayedInfo).monospacedDigit()
+                }.font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(11)
+        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius:12))
+    }
+
+    private var directControls: some View {
+        VStack(spacing: 10) {
+            speakerControls
+            HStack {
+                Text("Delay").fontWeight(.medium)
+                if engine.estimated { Text("Auto").font(.caption).foregroundStyle(Color.accentColor).help("Estimated from the player buffer") }
+                Spacer()
+                if engine.receiver != "Default" { Text(engine.receiver).lineLimit(1).foregroundStyle(.secondary).font(.caption) }
+                Stepper(value:$engine.delayMs, in:0...5800, step:1) { Text(verbatim:"\(Int(engine.delayMs.rounded())) ms") }
+                    .monospacedDigit().fixedSize()
+            }.disabled(engine.calibrating)
+            HStack {
+                Button("−250 ms") { engine.delayMs = max(0,engine.delayMs - 250) }
+                    .help("Use if the Mac plays late")
+                Spacer()
+                if engine.sending {
+                    Text(verbatim:String(format:"Queue %.2f s",Double(displayedQueue)/1000)).font(.caption).foregroundStyle(.secondary)
+                        .help("Player queue only. Speaker latency is separate.")
+                }
+                Spacer()
+                Button("+250 ms") { engine.delayMs = min(5800,engine.delayMs + 250) }
+                    .help("Use if the HomePod plays late")
+            }.controlSize(.small).disabled(engine.calibrating)
+        }
+    }
+
+    private func refresh() {
+        guard !sliding else { return }
+        if displayedQueue != engine.bufferMS { displayedQueue = engine.bufferMS }
+        if displayedInfo != engine.streamInfo { displayedInfo = engine.streamInfo }
+        engine.refreshVolumes()
+        engine.refreshApps()
+    }
+
+    private func volume(_ symbol: String, _ name: String, _ available: Bool,
+                        _ get: @escaping () -> Double, _ set: @escaping (Double) -> Void) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol).font(.system(size: 21)).frame(width: 26)
+            VStack(spacing: 3) {
+                HStack {
+                    Text(name).lineLimit(1).fontWeight(.medium).help(name)
+                    Spacer()
+                    Text(available ? get().formatted(.percent.precision(.fractionLength(0))) : "—")
+                        .monospacedDigit().foregroundStyle(.secondary)
+                }
+                VolumeControl(value:get(),label:name,change:set,editing:{ sliding = $0 }).frame(height:20)
+            }
+        }.disabled(!available).opacity(available ? 1 : 0.55)
+    }
+
+    private var routing: some View {
+        VStack(spacing: 4) {
+            HStack {
+                Text("Audio routing").foregroundStyle(.secondary).fontWeight(.medium)
+                Spacer()
+                if !engine.mirrorAll {
+                    Button(action: addApp) { Image(systemName: "plus").frame(width: 22, height: 20) }
+                        .buttonStyle(.plain).help("Add an application").accessibilityLabel("Add an application")
+                }
+                Menu {
+                    Toggle("Play all apps on both", isOn: $engine.mirrorAll)
+                } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Routing options")
+            }
+            if engine.mirrorAll {
+                HStack {
+                    Label("All apps on both devices", systemImage: "speaker.wave.2")
+                    Spacer()
+                    Button("Customize") { engine.mirrorAll = false }
+                }.frame(height: 32)
+            } else {
+                let rows = ForEach(engine.apps) { app in routeRow(app) }
+                if engine.apps.count > 5 {
+                    ScrollView { VStack(spacing: 4) { rows } }.frame(height: 156)
+                } else { rows }
+                routeRow(nil)
+            }
+        }
+    }
+
+    private func routeRow(_ app: AudioApp?) -> some View {
+        let rules = engine.routing
+        let route = app.map { rules.route($0.id) } ?? rules.fallback
+        let name = app?.name ?? "Other apps"
+        return HStack(spacing: 9) {
+            if let app {
+                Image(nsImage: appIcon(app.id)).resizable().frame(width: 21, height: 21)
+            } else {
+                Image(systemName: "square.grid.2x2.fill").font(.system(size: 16)).foregroundStyle(.secondary).frame(width: 21)
+            }
+            Text(name).lineLimit(1).help(name)
+            if app?.playing == true { Image(systemName: "speaker.wave.2.fill").font(.caption2).foregroundStyle(.secondary) }
+            Spacer(minLength: 0)
+            Menu {
+                ForEach(Route.allCases, id: \.self) { choice in
+                    Button {
+                        if let app {
+                            guard rules.overrides[app.id] != choice else { return }
+                            engine.routing.overrides[app.id] = choice
+                        }
+                        else if rules.fallback != choice { engine.routing.fallback = choice }
+                    } label: {
+                        if route == choice { Label(choice.rawValue, systemImage: "checkmark") }
+                        else { Text(choice.rawValue) }
+                    }
+                }
+                if let app, rules.overrides[app.id] != nil {
+                    Divider()
+                    Button("Use default (\(rules.fallback.rawValue))") {
+                        engine.routing.overrides.removeValue(forKey: app.id)
+                        engine.refreshApps()
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) { Text(route.rawValue); Image(systemName: "chevron.down").font(.caption.bold()) }
+                    .foregroundStyle(.secondary)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("\(name): \(route.rawValue)")
+        }.frame(height: 28)
+    }
+
+    private func addApp() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.prompt = "Play on both"
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { response in
+            guard response == .OK, let url = panel.url, let id = Bundle(url: url)?.bundleIdentifier,
+                  id != Bundle.main.bundleIdentifier else { return }
+            iconCache[id] = bundleIcon(url)
+            if engine.routing.overrides[id] == nil { engine.routing.overrides[id] = .both }
+            engine.refreshApps()
+        }
+    }
+}
+
+struct PreferencesView: View {
+    @ObservedObject var engine: Engine
     @AppStorage("showInMenuBar") private var showInMenuBar = true
     @State private var openAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            header
-            Divider()
-            volumes
-            syncButton
-            Divider()
-            advanced
-            Divider()
-            HStack {
-                Spacer()
-                Button("Quit AirSync") { engine.enabled = false; NSApp.terminate(nil) }
-                    .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .padding(14)
-        .frame(width: 280)
-        .onAppear { engine.devices = outputDevices(); engine.refreshVolumes() }
-    }
-
-    // MARK: Sections
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("AirSync").font(.headline)
-                Spacer()
-                Toggle("", isOn: $engine.enabled).toggleStyle(.switch).labelsHidden()
-            }
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(engine.renderer != nil && engine.level > 0.001 ? Color.green : Color.secondary.opacity(0.4))
-                    .frame(width: 7, height: 7)
-                Text(engine.status).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if engine.enabled && !defaultOutputIsAirPlay() {
-                Button("Open Sound Settings") {
-                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension")!)
+        Form {
+            Section("Audio") {
+                Picker("Engine", selection:$engine.direct) {
+                    Text("Direct AirPlay").tag(true)
+                    Text("System AirPlay (0.3)").tag(false)
                 }
-                .controlSize(.small)
-            }
-        }
-    }
-
-    private var volumes: some View {
-        VStack(spacing: 8) {
-            volumeRow("laptopcomputer", get: { engine.macVolume }, set: engine.setMacVolume)
-            volumeRow("homepod.fill", get: { engine.homeVolume }, set: engine.setHomeVolume)
-                .disabled(!engine.hasAirPlay)
-        }
-    }
-
-    private func volumeRow(_ icon: String, get: @escaping () -> Double, set: @escaping (Double) -> Void) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon).frame(width: 20).foregroundStyle(.secondary)
-            Slider(value: Binding(get: get, set: set), in: 0...1)
-        }
-    }
-
-    private var syncButton: some View {
-        Button {
-            engine.calibrate()
-        } label: {
-            HStack {
-                if engine.calibrating { ProgressView().controlSize(.small) }
-                Text(engine.calibrating ? "Listening…" : "Sync")
-            }
-            .frame(maxWidth: .infinity)
-        }
-        .controlSize(.large)
-        .disabled(!engine.enabled || engine.renderer == nil || engine.calibrating)
-        .help("Plays a few quiet high-pitched chirps and listens with the microphone for a few seconds to line up the Mac and the HomePod. The microphone is only used here, and only after you allow it.")
-    }
-
-    private var advanced: some View {
-        DisclosureGroup(isExpanded: $showAdvanced) {
-            VStack(alignment: .leading, spacing: 10) {
-                mirrorSection
-                Divider()
+                if engine.direct {
+                    Picker("Player input", selection:$engine.pcmDepth) {
+                        ForEach(PCMDepth.allCases, id: \.self) { depth in
+                            Text("\(depth.rawValue)-bit").tag(depth)
+                        }
+                    }.pickerStyle(.segmented).disabled(engine.enabled)
+                    Text(engine.enabled ? "Turn off AirSync to change bit depth." : "Stereo PCM before AirPlay. The receiver format may differ. Mac playback stays unchanged.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("Track AirPlay delay", isOn:$engine.autoDelay)
+                    Text("Adjusts when the player queue changes by 80 ms or more. Fine-tune with ±250 ms or Sync. No microphone needed for the estimate.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    TextField("Speaker profile", text:$engine.profile, prompt: Text("Default"))
+                    Text("Use the speaker name to save a delay for this local output. Select the actual speaker in the AirPlay menu.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                Picker("Local output", selection: $engine.deviceUID) {
+                    if !engine.devices.contains(where: { $0.uid == engine.deviceUID }) {
+                        Text("Unavailable").tag(engine.deviceUID)
+                    }
+                    ForEach(engine.devices) { Text($0.name).tag($0.uid) }
+                }
+                }
                 HStack {
                     Text("Delay")
                     Spacer()
-                    TextField("", value: delayBinding, format: .number.grouping(.never))
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 56)
-                    Text(verbatim: "ms").foregroundStyle(.secondary)
-                    Stepper("", value: delayBinding, in: 0...5000, step: 1).labelsHidden()
+                    TextField("Delay", value: delayBinding, format: .number.grouping(.never))
+                        .labelsHidden().multilineTextAlignment(.trailing).frame(width: 68)
+                    Text("ms").foregroundStyle(.secondary)
+                    Stepper("Delay", value: delayBinding, in: 0...(engine.direct ? 5800 : 5000)).labelsHidden()
                 }
-                Picker("Output", selection: $engine.deviceUID) {
-                    ForEach(engine.devices) { Text($0.name).tag($0.uid) }
+                if !engine.direct {
+                Toggle("Keep video in sync for Mac-only apps", isOn: $engine.othersSync)
+                    .help("Turn off for games and calls to avoid AirPlay latency.")
                 }
-                Divider()
+            }.disabled(engine.calibrating)
+            Section("General") {
                 Toggle("Open at login", isOn: Binding(get: { openAtLogin }, set: setOpenAtLogin))
-                VStack(alignment: .leading, spacing: 2) {
-                    Toggle("Show in menu bar", isOn: $showInMenuBar)
-                    Text("Hidden? Open AirSync again to bring the icon back.")
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
+                Toggle("Show in menu bar", isOn: $showInMenuBar)
+                if !showInMenuBar { Text("Reopen AirSync to restore the icon.").foregroundStyle(.secondary) }
             }
-            .padding(.top, 8)
-            .font(.callout)
-        } label: {
-            Text("Advanced").font(.callout)
-                .contentShape(Rectangle())
-                .onTapGesture { withAnimation { showAdvanced.toggle() } }
-        }
-    }
-
-    /// Which apps play on both speakers.
-    private var mirrorSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Play on HomePod and Mac").font(.caption).foregroundStyle(.secondary)
-            Toggle("All apps", isOn: $engine.mirrorAll)
-            if !engine.mirrorAll {
-                ForEach(engine.apps) { app in
-                    Toggle(isOn: Binding(get: { engine.mirrorApps.contains(app.id) },
-                                         set: { engine.setMirrored(app.id, $0) })) {
-                        HStack(spacing: 6) {
-                            Image(nsImage: appIcon(app.id)).resizable().frame(width: 16, height: 16)
-                            Text(app.name).lineLimit(1)
-                            if app.playing {
-                                Image(systemName: "speaker.wave.2.fill")
-                                    .font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-                Toggle("Other apps: Mac only", isOn: $engine.othersOnMac)
-                    .help("Apps that are not ticked above are taken off the HomePod and played on the Mac. Off: they play on the HomePod only.")
-                Toggle("Keep video in sync", isOn: $engine.othersSync)
-                    .disabled(!engine.othersOnMac)
-                    .help("Video players hold the picture back by the AirPlay latency, so those apps are delayed by the same ~2 s on the Mac. Turn off for games and calls.")
+        }.formStyle(.grouped).frame(width: 420, height: 500)
+            .onAppear { engine.devices = outputDevices(); openAtLogin = SMAppService.mainApp.status == .enabled }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                engine.devices = outputDevices()
+                openAtLogin = SMAppService.mainApp.status == .enabled
             }
-        }
-        .onAppear { engine.refreshApps() }
-        .onReceive(Timer.publish(every: 2, on: .main, in: .common).autoconnect()) { _ in engine.refreshApps() }
     }
 
     private func setOpenAtLogin(_ on: Bool) {
@@ -159,18 +361,43 @@ struct MenuView: View {
 
     private var delayBinding: Binding<Int> {
         Binding(get: { Int(engine.delayMs.rounded()) },
-                set: { engine.delayMs = Double(min(5000, max(0, $0))) })
+                set: { engine.delayMs = Double(min(engine.direct ? 5800 : 5000, max(0, $0))) })
     }
 }
 
 private var previewWindow: NSWindow?
+private weak var currentEngine: Engine?
+private func showPanel(_ e: Engine) {
+    if previewWindow == nil {
+        let w = NSWindow(contentRect:.zero,styleMask:[.titled,.closable,.miniaturizable],backing:.buffered,defer:false)
+        let view = NSHostingView(rootView:MenuView(engine:e))
+        w.contentView = view
+        w.isReleasedWhenClosed = false
+        w.title = "AirSync 0.4.12"
+        w.setContentSize(view.fittingSize)
+        w.center()
+        previewWindow = w
+    }
+    previewWindow?.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps:true)
+}
 private var iconCache: [String: NSImage] = [:]
+
+private func bundleIcon(_ url: URL) -> NSImage {
+    if let bundle = Bundle(url: url),
+       let file = bundle.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,
+       let resource = bundle.url(forResource: (file as NSString).deletingPathExtension, withExtension: "icns"),
+       let image = NSImage(contentsOf: resource) { return image }
+    return NSWorkspace.shared.icon(forFile: url.path)
+}
 
 func appIcon(_ bundleID: String) -> NSImage {
     if let i = iconCache[bundleID] { return i }
-    let icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
-        .map { NSWorkspace.shared.icon(forFile: $0.path) }
+    let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
+    let icon = running?.icon ?? (running?.bundleURL ?? appURL(bundleID))
+        .map(bundleIcon)
         ?? NSImage(systemSymbolName: "app", accessibilityDescription: nil)!
+    if iconCache.count >= 128 { iconCache.removeAll(keepingCapacity:true) }
     iconCache[bundleID] = icon
     return icon
 }
@@ -179,6 +406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Opening AirSync again while it runs (Spotlight, Finder, Dock) brings a hidden icon back.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         UserDefaults.standard.set(true, forKey: "showInMenuBar")
+        if let e = currentEngine { showPanel(e) }
         return false
     }
 }
@@ -195,20 +423,21 @@ struct AirSyncApp: App {
     @StateObject private var engine: Engine = {
         let e = Engine()
         let args = CommandLine.arguments
-        DispatchQueue.main.async { e.enabled = true }   // start on launch
+        NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.willSleepNotification, object:nil, queue:.main) { [weak e] _ in
+            if let e, e.direct { e.enabled = false }
+        }
+        if !e.direct || args.contains("--monitor") || args.contains("--calibrate") {
+            DispatchQueue.main.async { e.enabled = true }
+        }
         if let i = args.firstIndex(of: "--monitor") {
             let interval = i + 1 < args.count ? Double(args[i + 1]) ?? 30 : 30
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { e.monitor(interval: interval) }
         }
-        if args.contains("--preview") {
-            // Debug: show the menu in a normal window (for screenshots).
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                let w = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
-                w.contentView = NSHostingView(rootView: MenuView(engine: e))
-                w.title = "AirSync preview"
-                w.setContentSize(w.contentView!.fittingSize)
-                w.center(); w.orderFrontRegardless()
-                previewWindow = w
+        currentEngine = e
+        if args.contains("--preview") || !UserDefaults.standard.bool(forKey:"seenPanel0412") {
+            DispatchQueue.main.async {
+                showPanel(e)
+                UserDefaults.standard.set(true,forKey:"seenPanel0412")
             }
         }
         if args.contains("--register-login-item") {
@@ -223,8 +452,9 @@ struct AirSyncApp: App {
         MenuBarExtra(isInserted: $showInMenuBar) {
             MenuView(engine: engine)
         } label: {
-            Image(systemName: engine.enabled ? "hifispeaker.2.fill" : "hifispeaker.2")
+            Image(systemName: engine.enabled ? "waveform" : "waveform.slash")
         }
         .menuBarExtraStyle(.window)
+        Settings { PreferencesView(engine: engine) }
     }
 }

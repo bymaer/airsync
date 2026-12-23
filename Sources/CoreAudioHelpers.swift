@@ -87,11 +87,12 @@ func defaultOutputIsAirPlay() -> Bool {
 
 // MARK: - Volume
 
-private var volAddr = AudioObjectPropertyAddress(mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+private let volumeAddress = AudioObjectPropertyAddress(mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
                                                  mScope: kAudioObjectPropertyScopeOutput,
                                                  mElement: kAudioObjectPropertyElementMain)
 
 func getVolume(_ id: AudioObjectID?) -> Double? {
+    var volAddr = volumeAddress
     guard let id else { return nil }
     var v: Float32 = 0
     var size = UInt32(4)
@@ -99,6 +100,7 @@ func getVolume(_ id: AudioObjectID?) -> Double? {
 }
 
 func setVolume(_ id: AudioObjectID?, _ v: Double) {
+    var volAddr = volumeAddress
     guard let id else { return }
     var f = Float32(max(0, min(1, v)))
     AudioObjectSetPropertyData(id, &volAddr, 0, nil, 4, &f)
@@ -126,3 +128,20 @@ let hostTicksPerSecond: Double = {
 }()
 
 func hostSeconds(_ h: UInt64) -> Double { Double(h) / hostTicksPerSecond }
+
+// A discovered speaker may belong to another application. Only expose hardware
+// control for a writable AirPlay endpoint used by this player or our own process.
+func playerSpeaker(_ uid: String?) -> AudioObjectID? {
+    let own = processObject(pid:getpid())
+    var ids = Set<AudioObjectID>()
+    if own != kAudioObjectUnknown {
+        ids.formUnion(caList(own,kAudioProcessPropertyDevices,scope:kAudioObjectPropertyScopeOutput))
+    }
+    if let uid, !uid.isEmpty, let id = deviceID(uid:uid) { ids.insert(id) }
+    let air = ids.filter { caGet($0,kAudioDevicePropertyTransportType,UInt32(0)) == kAudioDeviceTransportTypeAirPlay }
+    guard air.count == 1, let id = air.first else { return nil }
+    var addr = volumeAddress
+    var writable: DarwinBoolean = false
+    guard AudioObjectIsPropertySettable(id,&addr,&writable) == noErr, writable.boolValue else { return nil }
+    return id
+}

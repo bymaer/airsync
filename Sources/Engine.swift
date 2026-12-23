@@ -55,6 +55,7 @@ final class DelayLine {
 /// taps are recreated, so after a rebuild the Mac copy starts empty and is exact again
 /// once it has refilled (~2 s). Rebuilds are therefore kept rare.
 final class Renderer {
+    var directMix: DirectMix?
     static let maxIn = 6, maxOut = 16
     let mirror: DelayLine      // mirrored apps (Spotify by default)
     let probe: DelayLine?      // calibration chirps (closed loop)
@@ -95,12 +96,18 @@ final class Renderer {
         @inline(__always) func sample(_ c: Int, _ i: Int) -> Float { c < nIn ? inPtr[c][i * inStride[c]] : 0 }
 
         let othersBase = probe == nil ? 2 : 4
+        directMix?.begin()
         mirror.beginCycle(); probe?.beginCycle(); others?.beginCycle()
         defer { mirror.endCycle(); probe?.endCycle(); others?.endCycle() }
         for i in 0..<n {
             let l = sample(0, i)
             let r = nIn > 1 ? sample(1, i) : l
             var (ol, or) = mirror.process(l, r)
+            if let mix = directMix {
+                let ping = mix.send(l, r, mix.hasSecond ? sample(2,i) : 0, mix.hasSecond ? sample(3,i) : 0)
+                ol = (mix.includeLocal ? ol * mix.musicGain : 0) + ping
+                or = (mix.includeLocal ? or * mix.musicGain : 0) + ping
+            }
             if let probe {
                 let (pl, pr) = probe.process(sample(2, i), sample(3, i))
                 ol += pl; or += pr
@@ -123,24 +130,203 @@ final class Renderer {
 final class Engine: ObservableObject {
     private let defaults = UserDefaults.standard
 
+    let bridge = DirectPlayer()
+    @Published var bassDB = min(6.0,max(0.0,UserDefaults.standard.double(forKey:"airBassDB"))) {
+        didSet {
+            defaults.set(bassDB,forKey:"airBassDB")
+            bridge.setBass(bassDB)
+        }
+    }
+    @Published var pcmDepth: PCMDepth = .saved(.standard) {
+        didSet { defaults.set(pcmDepth.rawValue,forKey:"airPCMDepth") }
+    }
+    var formatLabel: String {
+        let hz = bridge.rate
+        let frequency = hz % 1000 == 0 ? String(hz/1000) : String(format:"%.1f", Double(hz)/1000)
+        return "PCM \(bridge.depth.rawValue)-bit · \(frequency) kHz"
+    }
+    private var profiles: DelayProfiles { DelayProfiles(defaults: defaults) }
+    @Published var reconnecting = false
+    private var switchID = UUID()
+    private var estimate = QueueEstimate()
+    private var autoPending = false
+    private var queueGuard = QueueGuard()
+    private var stallRecovery = StallRecovery()
+    private var lastAppScan = -Double.infinity
+    private var speakerID: AudioObjectID?
+    private var lastSpeakerEdit = Date.distantPast
+    private var speakerWork: DispatchWorkItem?
+    @Published var estimated = false
+    @Published var autoDelay: Bool {
+        didSet {
+            defaults.set(autoDelay,forKey:"autoDelay")
+            resetEstimate()
+            if !autoDelay && direct { loadDelay() }
+        }
+    }
+    private func resetEstimate() {
+        estimate = QueueEstimate()
+        autoPending = autoDelay
+        estimated = false
+    }
+    private func observeDelay() {
+        guard !calibrating, !localOnly else { return }
+        estimate.observe(bufferMS, valid: bridge.playing && bridge.outputPeak > 0 &&
+            ProcessInfo.processInfo.systemUptime - bridge.sampleTime < 0.7)
+        guard autoDelay, autoPending || estimated, estimate.stable != nil,
+              let value = estimate.correction(current:delayMs, initial:autoPending, trim:profiles.trim(loadedUID,receiver)) else { return }
+        autoPending = false
+        restoring = true
+        delayMs = value
+        restoring = false
+        estimated = true
+    }
+
+    // Keep the receiver's player alive when both local devices use the same rate.
+    // Wait for Core Audio to publish a usable device before recreating the tap.
+    private func followOutput() {
+        guard direct, enabled, !reconnecting else { return }
+        let resume = sending
+        reconnecting = true
+        let token = UUID()
+        switchID = token
+        sending = false
+        teardown()
+        resetEstimate()
+        bufferMS = 0
+        level = 0
+        streamInfo = ""
+        status = "Ready"
+        func settle(_ previous:String, _ attempts:Int) {
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.3) { [weak self] in
+                guard let self, self.enabled, self.direct, self.switchID == token else { return }
+                let id = systemOutput()
+                let uid = self.localUID
+                let hz = caGet(id,kAudioDevicePropertyNominalSampleRate,Double(0))
+                guard id != 0, !uid.isEmpty, uid == previous, (8000...192000).contains(hz), !defaultOutputIsAirPlay() else {
+                    if attempts > 0 { settle(uid,attempts-1) }
+                    else { self.failDirect("Choose a local Mac output, then turn AirSync on.") }
+                    return
+                }
+                self.reconnecting = false
+                self.prepareDirect()
+                guard resume, self.enabled else { return }
+                self.sending = true
+                self.build()
+                if self.renderer == nil { self.sending = false }
+            }
+        }
+        settle(localUID,9)
+    }
+
+    private var activeUID = ""
+    private var loadedUID = ""
+    var localUID: String { direct ? caString(systemOutput(), kAudioDevicePropertyDeviceUID) : deviceUID }
+    var receiver: String { profile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Default" : profile.trimmingCharacters(in: .whitespacesAndNewlines) }
+    @Published var profile: String {
+        didSet { defaults.set(profile, forKey:"directProfile"); if direct { loadDelay() } }
+    }
+    private var restoring = false
+    @Published var direct: Bool {
+        didSet {
+            guard direct != oldValue else { return }
+            enabled = false
+            status = "Off"
+            defaults.set(direct, forKey:"directMode")
+            routing = Routing(defaults, direct:direct)
+            mirrorAll = defaults.bool(forKey:direct ? "directAll" : "mirrorAll")
+            loadDelay()
+            refreshVolumes()
+        }
+    }
+    @Published var sending = false
+    private var volumeDevice: AudioObjectID?
+    private let volumeQueue = DispatchQueue(label:"AirSync.volume")
+    private var volumeWork: DispatchWorkItem?
+    private var lastVolumeEdit = Date.distantPast
+    private(set) var streamInfo = ""
+    private(set) var bufferMS = 0
+    func loadDelay() {
+        resetEstimate()
+        restoring = true
+        loadedUID = localUID
+        delayMs = direct ? profiles.value(loadedUID,receiver) : (defaults.object(forKey:"delayMs") as? Double ?? 1942)
+        restoring = false
+    }
+    func toggleSend() {
+        guard direct, enabled, !calibrating, !reconnecting else { return }
+        if sending {
+            enabled = false
+        } else {
+            guard bridge.rate > 0 else { prepareDirect(); return }
+            resetEstimate()
+            sending = true
+            build()
+            if renderer == nil { sending = false }
+        }
+    }
+    private func failDirect(_ reason: String) {
+        enabled = false
+        status = reason
+    }
+    private func prepareDirect() {
+        let id = systemOutput()
+        guard id != 0, !defaultOutputIsAirPlay(), !localUID.isEmpty else {
+            failDirect("Choose headphones or speakers as Mac output."); return
+        }
+        let hz = caGet(id,kAudioDevicePropertyNominalSampleRate,Double(0))
+        guard (8000...192000).contains(hz) else { failDirect("Local output unavailable"); return }
+        activeUID = localUID
+        refreshVolumes(); loadDelay()
+        bridge.onFailure = { [weak self] reason in self?.failDirect(reason) }
+        bridge.onStall = { [weak self] in
+            guard let self, self.enabled, self.direct else { return }
+            guard self.stallRecovery.canRetry(now:ProcessInfo.processInfo.systemUptime) else {
+                self.failDirect("AirPlay stalled twice. Check the speaker and reconnect.")
+                return
+            }
+            self.recoverPlayer()
+        }
+        bridge.setBass(bassDB)
+        bridge.prepare(Int(hz),depth:pcmDepth)
+        status = "Ready"
+    }
     @Published var enabled = false { didSet { if enabled != oldValue { enabled ? start() : stop() } } }
     @Published var delayMs: Double {
-        didSet { defaults.set(delayMs, forKey: "delayMs"); applyParams() }
+        didSet {
+            if !restoring {
+                if direct {
+                    autoPending = false
+                    estimated = false
+                    profiles.save(delayMs,loadedUID,receiver)
+                    if sending, autoDelay, let base = estimate.stable {
+                        profiles.saveTrim(delayMs-Double(base),loadedUID,receiver)
+                    }
+                }
+                else { defaults.set(delayMs, forKey:"delayMs") }
+            }
+            if !calibrating && status.hasPrefix("In sync") { status = "Ready" }
+            applyParams()
+        }
     }
-    /// Mirror every app (true) or only `mirrorApps`.
+    /// Temporarily bypass all saved rules.
     @Published var mirrorAll: Bool {
-        didSet { defaults.set(mirrorAll, forKey: "mirrorAll"); rebuild() }
+        didSet { defaults.set(mirrorAll, forKey: direct ? "directAll" : "mirrorAll"); rebuild() }
     }
-    /// Bundle IDs of the apps played on both the HomePod and the Mac.
-    @Published var mirrorApps: Set<String> {
-        didSet { defaults.set(mirrorApps.sorted(), forKey: "mirrorApps"); rebuild() }
+    @Published var routing: Routing {
+        didSet { routing.save(defaults, direct:direct); rebuild() }
     }
-    /// Apps that have audio right now (for the menu).
+    var effective: Routing {
+        var result = routing
+        if mirrorAll { result.fallback = .both; result.overrides = [:] }
+        return result
+    }
     @Published var apps: [AudioApp] = []
-    /// Pull every app that is not mirrored off the AirPlay speaker and play it on the Mac.
-    @Published var othersOnMac: Bool {
-        didSet { defaults.set(othersOnMac, forKey: "othersOnMac"); rebuild() }
-    }
+    @Published var localName = "Mac"
+    @Published var remoteName = "AirPlay"
+    @Published var hasLocalVolume = false
+    @Published var airSelected = false
+    private(set) var localOnly = false
     /// Delay other apps by the latency AirPlay reports, so video players stay lip-synced.
     /// Off = no delay (games, calls), but video sound will run ahead of the picture.
     @Published var othersSync: Bool {
@@ -187,13 +373,17 @@ final class Engine: ObservableObject {
     }
 
     init() {
-        delayMs = defaults.object(forKey: "delayMs") as? Double ?? 2000
-        mirrorAll = defaults.bool(forKey: "mirrorAll")
-        mirrorApps = Set(defaults.stringArray(forKey: "mirrorApps") ?? ["com.spotify.client"])
+        let mode = defaults.object(forKey:"directMode") as? Bool ?? true
+        autoDelay = defaults.object(forKey:"autoDelay") as? Bool ?? true
+        direct = mode
+        profile = defaults.string(forKey:"directProfile") ?? ""
+        delayMs = defaults.object(forKey: "delayMs") as? Double ?? 1942
+        mirrorAll = defaults.bool(forKey: mode ? "directAll" : "mirrorAll")
+        routing = Routing(defaults, direct:mode)
         helperApps = defaults.dictionary(forKey: "helperApps") as? [String: String] ?? [:]
-        othersOnMac = defaults.object(forKey: "othersOnMac") as? Bool ?? true
         othersSync = defaults.object(forKey: "othersSync") as? Bool ?? true
         deviceUID = defaults.string(forKey: "deviceUID") ?? "BuiltInSpeakerDevice"
+        loadDelay()
     }
 
     func debug(_ s: String) {
@@ -205,28 +395,89 @@ final class Engine: ObservableObject {
     // MARK: Volumes
 
     func refreshVolumes() {
-        macVolume = getVolume(deviceID(uid: deviceUID)) ?? 0
-        let hp = getVolume(airplayDevice())
-        hasAirPlay = hp != nil
-        homeVolume = hp ?? 0
+        if direct && !enabled && loadedUID != localUID { loadDelay() }
+        let local = direct ? systemOutput() : deviceID(uid: deviceUID)
+        if volumeDevice != local {
+            volumeWork?.cancel()
+            volumeWork = nil
+            lastVolumeEdit = .distantPast
+            volumeDevice = local
+        }
+        let volume = getVolume(local)
+        if hasLocalVolume != (volume != nil) { hasLocalVolume = volume != nil }
+        let name = local.map { caString($0, kAudioObjectPropertyName) } ?? "Output unavailable"
+        if localName != name { localName = name }
+        if Date().timeIntervalSince(lastVolumeEdit) > 0.6 && macVolume != (volume ?? 0) { macVolume = volume ?? 0 }
+        let selected = defaultOutputIsAirPlay()
+        if airSelected != selected { airSelected = selected }
+        let air = direct ? (enabled ? playerSpeaker(bridge.player.audioOutputDeviceUniqueID) : nil) : (selected ? systemOutput() : nil)
+        if speakerID != air {
+            speakerWork?.cancel()
+            speakerWork = nil
+            speakerID = air
+            lastSpeakerEdit = .distantPast
+        }
+        let speakerName = air.map { caString($0, kAudioObjectPropertyName) } ?? "AirPlay"
+        if remoteName != speakerName { remoteName = speakerName }
+        let hp = getVolume(air)
+        if hasAirPlay != (hp != nil) { hasAirPlay = hp != nil }
+        if Date().timeIntervalSince(lastSpeakerEdit)>0.6 && homeVolume != (hp ?? 0) { homeVolume = hp ?? 0 }
     }
-    func setMacVolume(_ v: Double) { macVolume = v; setVolume(deviceID(uid: deviceUID), v) }
-    func setHomeVolume(_ v: Double) { homeVolume = v; setVolume(airplayDevice(), v) }
+    func setSpeakerVolume(_ value:Double) {
+        guard direct, enabled, let id = speakerID else { return }
+        lastSpeakerEdit = Date()
+        homeVolume = value
+        guard speakerWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.speakerWork = nil
+            guard self.enabled, self.direct, self.speakerID == id else { return }
+            let v = self.homeVolume
+            let uid = self.bridge.player.audioOutputDeviceUniqueID
+            self.volumeQueue.async {
+                if playerSpeaker(uid) == id { setVolume(id,v) }
+            }
+        }
+        speakerWork = work
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.04,execute:work)
+    }
+    func setMacVolume(_ v: Double) {
+        guard let id = volumeDevice else { return }
+        macVolume = v
+        lastVolumeEdit = Date()
+        guard volumeWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.volumeWork = nil
+            guard self.volumeDevice == id else { return }
+            let value = self.macVolume
+            self.volumeQueue.async { setVolume(id,value) }
+        }
+        volumeWork = work
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.025,execute:work)
+    }
+    func setHomeVolume(_ v: Double) { homeVolume = v; if defaultOutputIsAirPlay() { setVolume(caGet(systemObject, kAudioHardwarePropertyDefaultOutputDevice, AudioObjectID(0)), v) } }
 
     // MARK: Lifecycle
 
     private func applyParams() {
         guard let r = renderer else { return }
-        r.mirror.delayFrames = Int((delayMs / 1000 * sampleRate).rounded())
         r.probe?.delayFrames = Int((probeDelayMs / 1000 * sampleRate).rounded())
+        if direct {
+            r.mirror.delayFrames = Int((delayMs / 1000 * sampleRate).rounded())
+            return
+        }
         let others = othersSync ? max(0, (airplayReportedLatency() ?? 0) - macLatency) : 0
+        r.mirror.delayFrames = Int(((localOnly ? others : delayMs / 1000) * sampleRate).rounded())
         r.others?.delayFrames = Int((others * sampleRate).rounded())
     }
 
     func rebuild() {
         guard enabled else { return }
+        if direct && !sending { return }
         debug("rebuild")
         teardown(); build()
+        if direct && renderer == nil { sending = false }
     }
 
     private func start() {
@@ -243,7 +494,12 @@ final class Engine: ObservableObject {
         }
         // The AirPlay device only exists while it is the system output: follow changes.
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self, self.enabled, !self.calibrating else { return }
+            guard let self, self.enabled else { return }
+            if self.direct {
+                if self.activeUID != self.localUID { self.followOutput() }
+                return
+            }
+            guard !self.calibrating else { return }
             self.debug("default output changed")
             self.rebuild()
         }
@@ -252,21 +508,63 @@ final class Engine: ObservableObject {
                                               mElement: kAudioObjectPropertyElementMain)
         AudioObjectAddPropertyListenerBlock(systemObject, &addr, .main, block)
         outputListener = block
-        build()
+        if direct { prepareDirect() } else { build() }
+    }
+
+    private func recoverPlayer() {
+        bridge.mix?.cancelPing()
+        bridge.mix?.setDucking(false)
+        resetEstimate()
+        bufferMS = 0
+        streamInfo = "Buffering"
+        status = "Recovering AirPlay…"
+        bridge.resetStream()
     }
 
     private func tick() {
         guard enabled else { return }
+        if direct {
+            guard !reconnecting else { return }
+            if activeUID != localUID || defaultOutputIsAirPlay() || Int(caGet(systemOutput(), kAudioDevicePropertyNominalSampleRate, Double(0))) != bridge.rate { followOutput(); return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if bufferMS != bridge.bufferedMS { bufferMS = bridge.bufferedMS }
+            switch queueGuard.observe(ms:bufferMS,now:now,fresh:sending && !calibrating && now-bridge.sampleTime < 0.8) {
+            case .restart:
+                recoverPlayer()
+                return
+            case .disconnect:
+                failDirect("AirPlay is too far behind. Reconnect the speaker.")
+                return
+            case .wait: break
+            }
+            if status == "Recovering AirPlay…", bridge.playing, (1...5800).contains(bufferMS) { status = "Ready" }
+            let db = bridge.outputPeak == 0 ? "Silent" : "\(Int(20*log10(Double(bridge.outputPeak)/bridge.depth.scale))) dBFS"
+            let info = (bridge.playing ? "Playing" : "Buffering") + " · " + db
+            if streamInfo != info { streamInfo = info }
+            guard sending else { return }
+            observeDelay()
+            let signal: Float = (renderer?.mirror.takePeak() ?? 0) > 0.00001 ? 1 : 0
+            if level != signal { level = signal }
+            if !calibrating && now-lastAppScan >= (tapsByBundle ? 4.5 : 0.5) {
+                lastAppScan = now
+                let procs = audioProcesses()
+                learnHelpers(procs)
+                if tapKey(procs) != tappedKey { rebuild() }
+            }
+            return
+        }
         level = renderer?.mirror.takePeak() ?? 0
         debug("status=\(status) level=\(level)")
         guard !calibrating else { return }
 
         let procs = audioProcesses()
         learnHelpers(procs)
-        let playing = mirrored(procs).contains { $0.playing }
+        let rules = effective
+        let playing = procs.contains { $0.playing && rules.route($0.appID) != .remote }
+        if renderer == nil && !playing { return }
         if renderer == nil {
             // Idle or waiting: come back as soon as a mirrored app plays (and AirPlay is selected).
-            if playing && defaultOutputIsAirPlay() { build() }
+            if defaultOutputIsAirPlay() { build() }
             return
         }
         if playing { silentSince = nil }
@@ -282,6 +580,15 @@ final class Engine: ObservableObject {
     }
 
     private func stop() {
+        switchID = UUID()
+        queueGuard = QueueGuard()
+        stallRecovery = StallRecovery()
+        speakerWork?.cancel()
+        speakerWork = nil
+        speakerID = nil
+        if direct { hasAirPlay = false }
+        reconnecting = false
+        resetEstimate()
         watchTimer?.invalidate(); watchTimer = nil
         if let block = outputListener {
             var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
@@ -290,7 +597,10 @@ final class Engine: ObservableObject {
             AudioObjectRemovePropertyListenerBlock(systemObject, &addr, .main, block)
             outputListener = nil
         }
+        sending = false
         teardown()
+        bufferMS = 0
+        bridge.stop()
         status = "Off"
         level = 0
     }
@@ -301,9 +611,15 @@ final class Engine: ObservableObject {
         rebuild()
     }
 
+    // The tap owns the selected app's output until teardown destroys it.
+    // Avoid reintroducing dry audio during a route change or a brief IO gap.
+    static func playbackPolicy(muted: Bool) -> CATapMuteBehavior {
+        muted ? .muted : .unmuted
+    }
+
     private func makeTap(_ d: CATapDescription, _ name: String, muted: Bool) -> String? {
         d.uuid = UUID()
-        d.muteBehavior = muted ? .muted : .unmuted
+        d.muteBehavior = Self.playbackPolicy(muted: muted)
         d.isPrivate = true
         d.name = name
         var id = AudioObjectID(kAudioObjectUnknown)
@@ -315,10 +631,6 @@ final class Engine: ObservableObject {
 
     // MARK: What to tap
 
-    private func mirrored(_ procs: [AudioProcess]) -> [AudioProcess] {
-        mirrorAll ? procs : procs.filter { mirrorApps.contains($0.appID) }
-    }
-
     private func learnHelpers(_ procs: [AudioProcess]) {
         var changed = false
         for p in procs where p.bundleID != p.appID && helperApps[p.bundleID] == nil {
@@ -327,16 +639,20 @@ final class Engine: ObservableObject {
         if changed { defaults.set(helperApps, forKey: "helperApps") }
     }
 
-    /// Bundle IDs for a macOS 26 tap: the mirrored apps and every helper seen for them.
-    private var mirrorBundleIDs: [String] {
-        (mirrorApps.union(helperApps.filter { mirrorApps.contains($0.value) }.keys)).sorted()
+    private func targets(_ route: Route, _ procs: [AudioProcess]) -> (global: Bool, bundles: [String], processes: [AudioObjectID]) {
+        let rules = effective
+        let ids = rules.members(route)
+        let bundles = ids.union(helperApps.filter { ids.contains($0.value) }.keys)
+        return (route == rules.fallback, bundles.sorted(), procs.filter { ids.contains($0.appID) }.map(\.object).sorted())
     }
 
-    /// Identity of what the taps cover; a change means re-tapping.
     private func tapKey(_ procs: [AudioProcess]) -> String {
-        if mirrorAll { return "all" }
-        if tapsByBundle { return mirrorBundleIDs.joined(separator: ",") }
-        return mirrored(procs).map { String($0.object) }.sorted().joined(separator: ",")
+        [Route.both, direct ? .remote : .local].map { route in
+            let t = targets(route, procs)
+            if t.global && t.bundles.isEmpty { return "all" }
+            if tapsByBundle { return t.bundles.joined(separator: ",") }
+            return t.processes.map(String.init).joined(separator: ",")
+        }.joined(separator: "|")
     }
 
     /// AirSync itself and the calibration helper never belong to any tap.
@@ -348,53 +664,50 @@ final class Engine: ObservableObject {
         return own
     }
 
-    private func mirrorTapDescription(_ procs: [AudioProcess]) -> CATapDescription {
-        if mirrorAll { return CATapDescription(stereoGlobalTapButExcludeProcesses: ownProcesses) }
+    private func tapDescription(_ route: Route, _ procs: [AudioProcess]) -> CATapDescription? {
+        let t = targets(route, procs)
+        if t.global && t.bundles.isEmpty { return CATapDescription(stereoGlobalTapButExcludeProcesses: ownProcesses) }
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
-            let d = CATapDescription(stereoMixdownOfProcesses: [])
-            d.bundleIDs = mirrorBundleIDs
+            guard t.global || !t.bundles.isEmpty else { return nil }
+            let d = t.global ? CATapDescription(stereoGlobalTapButExcludeProcesses: ownProcesses)
+                             : CATapDescription(stereoMixdownOfProcesses: [])
+            d.bundleIDs = t.bundles
             d.isProcessRestoreEnabled = true
             return d
         }
         #endif
-        return CATapDescription(stereoMixdownOfProcesses: mirrored(procs).map(\.object))
-    }
-
-    private func othersTapDescription(_ procs: [AudioProcess]) -> CATapDescription {
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            let d = CATapDescription(stereoGlobalTapButExcludeProcesses: ownProcesses)
-            d.bundleIDs = mirrorBundleIDs
-            d.isProcessRestoreEnabled = true
-            return d
-        }
-        #endif
-        return CATapDescription(stereoGlobalTapButExcludeProcesses: ownProcesses + mirrored(procs).map(\.object))
+        if t.global { return CATapDescription(stereoGlobalTapButExcludeProcesses: ownProcesses + t.processes) }
+        return t.processes.isEmpty ? nil : CATapDescription(stereoMixdownOfProcesses: t.processes)
     }
 
     func refreshApps() {
-        let a = audioApps(selected: mirrorApps)
+        let a = audioApps(selected: Set(routing.overrides.keys))
         if a != apps { apps = a }
-    }
-
-    func setMirrored(_ id: String, _ on: Bool) {
-        if on { mirrorApps.insert(id) } else { mirrorApps.remove(id) }
     }
 
     private func build() {
         let procs = audioProcesses()
         learnHelpers(procs)
         tappedKey = tapKey(procs)
-        // Without the AirPlay output there is nothing to sync to, and mirroring would echo.
-        guard defaultOutputIsAirPlay() else { status = "Choose your HomePod as the sound output"; return }
-        guard !mirrored(procs).isEmpty else { status = "Waiting for music"; return }
+        // Each engine requires a different system output to avoid a feedback loop.
+        guard direct ? (!defaultOutputIsAirPlay() && activeUID == localUID) : defaultOutputIsAirPlay() else {
+            status = direct ? "Output changed. Reconnect AirPlay." : "Select an AirPlay speaker in Sound"
+            return
+        }
+        let both = tapDescription(.both, procs)
+        let secondary = tapDescription(direct ? .remote : .local, procs)
+        guard let first = both ?? secondary else {
+            status = direct ? "Choose an app to send and start playback." : "Waiting for audio"
+            return
+        }
+        localOnly = both == nil
 
         func entry(_ uid: String) -> [String: Any] {
             [kAudioSubTapDriftCompensationKey: true, kAudioSubTapUIDKey: uid]
         }
         // Tap order defines input channel order: mirrored, [probe], [others].
-        guard let mirrorUID = makeTap(mirrorTapDescription(procs), "AirSync mirror", muted: false)
+        guard let mirrorUID = makeTap(first, "AirSync primary", muted: direct || localOnly)
         else { teardown(); return }
         var tapList = [entry(mirrorUID)]
         if let probe = probeProcess {
@@ -402,28 +715,36 @@ final class Engine: ObservableObject {
                                     "AirSync probe", muted: false) else { teardown(); return }
             tapList.append(entry(uid))
         }
-        let others = othersOnMac && !mirrorAll
-        if others {
-            guard let uid = makeTap(othersTapDescription(procs), "AirSync others", muted: true)
+        let others = !localOnly && secondary != nil
+        if let secondary, others {
+            guard let uid = makeTap(secondary, "AirSync others", muted: true)
             else { teardown(); return }
             tapList.append(entry(uid))
         }
 
+        let outputUID = direct ? activeUID : localUID
         let desc: [String: Any] = [
             kAudioAggregateDeviceNameKey: "AirSync",
             kAudioAggregateDeviceUIDKey: "airsync-" + UUID().uuidString,
-            kAudioAggregateDeviceMainSubDeviceKey: deviceUID,
+            kAudioAggregateDeviceMainSubDeviceKey: outputUID,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,
             kAudioAggregateDeviceTapAutoStartKey: true,
-            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: deviceUID]],
+            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
             kAudioAggregateDeviceTapListKey: tapList,
         ]
         var err = AudioHardwareCreateAggregateDevice(desc as CFDictionary, &aggID)
         guard err == noErr else { status = "Aggregate error \(err)"; teardown(); return }
 
         sampleRate = caGet(aggID, kAudioDevicePropertyNominalSampleRate, Float64(48000))
-        let r = Renderer(sampleRate: sampleRate, probe: probeProcess != nil, others: others)
+        guard (8000...192000).contains(sampleRate) else { status = "Unsupported output rate"; teardown(); return }
+        let r = Renderer(sampleRate: sampleRate, probe: probeProcess != nil, others: !direct && others)
+        if direct {
+            guard Int(sampleRate) == bridge.rate else { status = "Sample rate changed. Reconnect AirPlay."; teardown(); return }
+            let mix = DirectMix(rate:sampleRate,local:both != nil,second:others)
+            r.directMix = mix
+            bridge.mix = mix
+        }
         renderer = r
         applyParams()
 
@@ -435,10 +756,11 @@ final class Engine: ObservableObject {
         guard err == noErr else { status = "Start error \(err)"; teardown(); return }
 
         silentSince = nil
-        status = "Playing on Mac and HomePod"
+        status = localOnly ? (direct ? "AirPlay only" : "Mac only") : "Ready"
     }
 
     private func teardown() {
+        bridge.mix = nil
         if aggID != kAudioObjectUnknown {
             if let procID {
                 AudioDeviceStop(aggID, procID)
