@@ -1,6 +1,9 @@
 import AVKit
 import SwiftUI
 import CoreAudio
+import os
+
+private let streamLog = Logger(subsystem: "io.github.bymaer.airsync", category: "stream")
 
 struct AirPicker: NSViewRepresentable {
     let player: AVPlayer
@@ -96,6 +99,12 @@ final class DirectPlayer {
     let player = AVPlayer()
     private let worker = DispatchQueue(label:"AirSync.playback", qos:.userInitiated)
     private let monitor = DispatchQueue(label:"AirSync.monitor")
+    // Apart from the monitor, whose player queries can block while a stream is stuck.
+    private let transport = DispatchQueue(label:"AirSync.transport")
+    private var watch = StallWatch(now:0)
+    private var keeper = QueueKeeper()
+    private var skip = 0      // input frames still to drop
+    private var stallObserver: NSObjectProtocol?
     private var checking = false
     private var currentItem: AVPlayerItem?
     private var lastFeed = 0.0
@@ -107,8 +116,6 @@ final class DirectPlayer {
     private var timer: DispatchSourceTimer?
     private var pcm = [UInt8](repeating:0,count:16384*6)
     private(set) var depth: PCMDepth = .standard
-    private var lastProgress = 0.0
-    private var position = 0.0
     private var lastPoll = 0.0
     private var bass = ASBass()
     private var bassDB: Float = 0
@@ -166,7 +173,7 @@ final class DirectPlayer {
         bass = ASBass()
         let s = Stream(rate:hz,depth:format,queue:worker)
         stream = s
-        s.writePCM(nil,count:(hz/2)*format.frameBytes)
+        s.writePCM(nil,count:Int(Double(hz)*QueueKeeper.prefill)*format.frameBytes)
         let item = AVPlayerItem(asset:s.asset)
         currentItem = item
         checking = false
@@ -177,16 +184,59 @@ final class DirectPlayer {
         player.automaticallyWaitsToMinimizeStalling = false
         player.replaceCurrentItem(with:item)
         player.playImmediately(atRate:1)
-        position = 0
         lastPoll = 0
-        lastProgress = ProcessInfo.processInfo.systemUptime
+        lastFeed = ProcessInfo.processInfo.systemUptime
+        watch = StallWatch(now:lastFeed)
+        keeper = QueueKeeper()
+        skip = 0
         idle = InputGap()
-        lastFeed = lastProgress
+        observeStalls(item)
         let t = DispatchSource.makeTimerSource(queue:worker)
         timer = t
         t.schedule(deadline:.now(),repeating:.milliseconds(32),leeway:.milliseconds(4))
         t.setEventHandler { [weak self] in self?.feed(token) }
         t.resume()
+    }
+
+    private func observeStalls(_ item:AVPlayerItem?) {
+        if let stallObserver { NotificationCenter.default.removeObserver(stallObserver) }
+        stallObserver = item.map { item in
+            NotificationCenter.default.addObserver(forName:AVPlayerItem.playbackStalledNotification,object:item,queue:nil) { [weak self] _ in
+                guard let self else { return }
+                self.worker.async {
+                    guard self.currentItem === item else { return }
+                    streamLog.notice("player stalled at \(self.watch.position, format:.fixed(precision:2)) s")
+                    self.watch.reportStall(now:ProcessInfo.processInfo.systemUptime,confirmed:true)
+                    self.keeper.reset()
+                    self.push(item)
+                }
+            }
+        }
+    }
+
+    /// Worker queue. Restart a halted player, or ask for a new stream. False when giving up on this one.
+    @discardableResult private func push(_ item:AVPlayerItem) -> Bool {
+        let action = watch.step(now:ProcessInfo.processInfo.systemUptime)
+        switch action {
+        case .none: return true
+        case .restart: return false
+        case .resume, .kick:
+            streamLog.notice("resuming player, \(action == .kick ? "pause and play" : "play", privacy:.public)")
+            transport.async {
+                guard self.player.currentItem === item else { return }
+                if action == .kick { self.player.pause() }
+                self.player.playImmediately(atRate:1)
+            }
+            return true
+        }
+    }
+
+    /// Worker queue. Write frames, minus those the queue keeper wants dropped.
+    private func write(_ s:Stream,_ source:UnsafeRawPointer?,_ frames:Int) {
+        let drop = min(skip,frames)
+        skip -= drop
+        guard frames > drop else { return }
+        s.writePCM(source.map { $0+drop*s.depth.frameBytes },count:(frames-drop)*s.depth.frameBytes)
     }
 
     private func fail(_ message:String,_ token:UUID) {
@@ -206,15 +256,15 @@ final class DirectPlayer {
             var batchPeak: UInt32 = 0
             let n = Int(as_encode_eq(m.queue,&pcm,16384,Int32(s.depth.rawValue),&batchPeak,&bass,Int32(s.rate),bassDB))
             let pad = idle.padding(received:n, elapsed:elapsed, rate:s.rate)
-            if pad > 0 { bass = ASBass(); s.writePCM(nil,count:s.depth.frameBytes*pad) }
+            if pad > 0 { bass = ASBass(); write(s,nil,pad) }
             if n>0 {
                 peak = max(peak,Int(batchPeak))
-                pcm.withUnsafeBytes { s.writePCM($0.baseAddress, count:s.depth.frameBytes*n) }
+                pcm.withUnsafeBytes { write(s,$0.baseAddress,n) }
             }
         } else {
             idle = InputGap()
             let n = Self.padding(rate:s.rate,elapsed:elapsed,fraction:&fraction)
-            if n>0 { s.writePCM(nil,count:n*s.depth.frameBytes) }
+            if n>0 { write(s,nil,n) }
         }
         guard now-lastPoll >= 0.32 else { return }
         lastPoll = now
@@ -225,7 +275,8 @@ final class DirectPlayer {
             start(s.rate,s.depth,token)
             return
         }
-        if now-lastProgress > 8 {
+        if !push(item) {
+            streamLog.notice("rebuilding stream")
             timer?.cancel()
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.epoch == token else { return }
@@ -243,18 +294,23 @@ final class DirectPlayer {
             let failed = item.status == .failed || self.player.status == .failed
             let message = item.error?.localizedDescription
             let active = self.player.timeControlStatus == .playing
-            if self.player.rate == 0 && item.status == .readyToPlay && self.player.currentItem === item {
-                self.player.playImmediately(atRate:1)
-            }
+            let halted = self.player.rate == 0 && item.status == .readyToPlay && self.player.currentItem === item
             self.worker.async {
                 guard self.currentItem === item else { return }
                 self.checking = false
                 if failed { self.fail(message ?? "AirPlay interrupted. Reconnect.",token); return }
-                if time.isFinite && time > self.position {
-                    self.position = time
-                    self.lastProgress = sampled
+                if halted { self.watch.reportStall(now:sampled,confirmed:false) }
+                let moving = self.watch.observe(time,sampled:sampled)
+                let queue = Double(s.end-44)/Double(s.bytesPerSecond)-self.watch.position
+                let ms = Int(max(0,queue)*1000)
+                // A late answer would misread the queue by the time it took.
+                let fresh = ProcessInfo.processInfo.systemUptime-sampled < 0.1
+                if self.skip == 0, fresh {
+                    let fix = self.keeper.correction(queue:queue,moving:moving)
+                    if fix != 0 { streamLog.notice("queue \(ms) ms, correcting by \(Int(fix*1000)) ms") }
+                    if fix > 0 { s.writePCM(nil,count:Int(fix*Double(s.rate))*s.depth.frameBytes) }
+                    if fix < 0 { self.skip = Int(-fix*Double(s.rate)) }
                 }
-                let ms = Int(max(0,Double(s.end-44)/Double(s.bytesPerSecond)-self.position)*1000)
                 let level = self.peak
                 self.peak = 0
                 DispatchQueue.main.async {
@@ -273,6 +329,7 @@ final class DirectPlayer {
         mix = nil
         outputPeak = 0; rate = 0; playing = false; bufferedMS = 0
         worker.async {
+            self.observeStalls(nil)
             self.currentItem = nil
             self.timer?.cancel(); self.timer = nil
             self.stream?.close(); self.stream = nil
@@ -307,7 +364,8 @@ struct QueueEstimate {
 }
 
 
-// Sample at one second intervals. Ignore brief handoffs. Never restart in a loop.
+// Sample at one second intervals. QueueKeeper drains a long queue by itself, for example
+// after choosing a speaker. Step in only when it cannot. Never restart in a loop.
 struct QueueGuard {
     enum Action { case wait, restart, disconnect }
     private var excessive = 0
@@ -315,7 +373,7 @@ struct QueueGuard {
     mutating func observe(ms:Int, now:Double, fresh:Bool) -> Action {
         guard fresh, ms > 5800 else { excessive = 0; return .wait }
         excessive += 1
-        guard excessive >= 3 else { return .wait }
+        guard excessive >= 8 else { return .wait }
         excessive = 0
         guard now-lastRestart >= 60 else { return .disconnect }
         lastRestart = now
@@ -336,13 +394,5 @@ struct InputGap {
         let n = Int(pending)
         pending -= Double(n)
         return n
-    }
-}
-struct StallRecovery {
-    private var last = -Double.infinity
-    mutating func canRetry(now:Double) -> Bool {
-        guard now-last >= 60 else { return false }
-        last = now
-        return true
     }
 }

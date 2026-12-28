@@ -40,7 +40,7 @@ AirSync taps the chosen apps with a [Core Audio process tap](https://developer.a
 - **Routing per app:** Mac + AirPlay, Mac only or AirPlay only, plus a rule for all other apps.
 - **Bass Boost** (Direct): up to +6 dB below about 120 Hz, with a peak limiter. Click the dB value to reset.
 - **Player input** (Direct): 16-bit or 24-bit PCM. AirPlay may convert it afterwards.
-- **Delay tracking** (Direct): estimates the delay from the player queue, without a microphone. Fine-tune with ±250 ms or in Settings.
+- **Delay** (Direct): both outputs play about 4–5 seconds behind the app, so pausing or skipping a track is heard late. AirSync tracks the exact delay: it estimates the delay from the player queue, without a microphone. Fine-tune with ±250 ms or in Settings.
 - **Speaker profiles** (Direct): a saved delay per local output and speaker name.
 - **Open at login** and a hideable menu bar icon (open AirSync again to bring it back).
 
@@ -66,7 +66,7 @@ git clone https://github.com/bymaer/airsync && cd airsync
 open AirSync.app
 ```
 
-Or download `AirSync.zip` from [Releases](../../releases). The app is ad-hoc signed, not notarized, so after unzipping run:
+Or download `AirSync.zip` from [Releases](../../releases). The app is ad-hoc signed, not notarized, so macOS blocks the first launch. Try to open it once, then go to **System Settings → Privacy & Security** and press **Open Anyway**. Or run this after unzipping:
 
 ```bash
 xattr -dr com.apple.quarantine AirSync.app
@@ -83,6 +83,7 @@ Quit any older AirSync first: all versions share one bundle ID. macOS asks for *
 ## Known issues
 
 - **Direct AirPlay can freeze the app.** Seen in 0.4.12 on an Intel Mac with macOS 26.7.4, about 15 minutes after launch: the main thread was blocked inside Apple's media frameworks. Not fixed yet. Force-quit AirSync (⌥⌘Esc) to recover.
+- **Direct AirPlay can go silent for a few seconds.** macOS sometimes halts the player that feeds the speaker. AirSync 0.4.13 keeps a longer buffer and restarts it. After four failed restarts in two minutes it disconnects.
 - AirSync cannot confirm that the speaker is really playing. Check it in the AirPlay menu.
 - The delay can change with the network. Press Sync again if you hear an echo.
 - Safari and other WebKit apps play through a shared system process and cannot be routed separately. Use "Play all apps on both".
@@ -95,7 +96,7 @@ CYCLES=50 bash bench.sh    # repeated muted sessions: CPU, memory, leaks
 open AirSync.app --stderr /tmp/airsync.log --args --log
 ```
 
-Run the tests with a local sound output selected: the playback checks are timing-sensitive and fail when the player starts slowly, for example over AirPlay.
+The playback checks are timing-sensitive. Run them on an idle Mac.
 
 Please attach the log to issues, with your Mac model, macOS version and speaker.
 

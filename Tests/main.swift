@@ -87,16 +87,31 @@ precondition(abs(measurement.gapMs-1942)<0.1 && measurement.confidence>=6 && mea
 precondition(combine([]) == nil && combine([1942,2500,3200]) == nil)
 print("PASS: acoustic simulation",measurement.gapMs)
 
+// Keep the muted players off a speaker selected as system output: AirPlay needs
+// seconds to start, and tests should not open a session on it.
+let testOutput = defaultOutputIsAirPlay() ? outputDevices().first?.uid : nil
+func mute(_ player: AVPlayer) {
+    player.isMuted = true
+    if let testOutput { player.audioOutputDeviceUniqueID = testOutput }
+}
+/// Run the main loop until `done`, at most `limit` seconds.
+func wait(_ limit: Double, _ done: () -> Bool) -> Bool {
+    let end = Date(timeIntervalSinceNow:limit)
+    while Date() < end { if done() { return true }; RunLoop.main.run(until:Date(timeIntervalSinceNow:0.02)) }
+    return done()
+}
+let healthyQueue = 3700...4900   // ms, QueueKeeper's band plus measurement noise
+
     for hz in [48000,44100,96000,192000] {
         let s = Stream(rate:hz)
         s.append(Data(count:hz*2))
         let item = AVPlayerItem(asset:s.asset)
         item.preferredForwardBufferDuration = 0.5
         let p = AVPlayer(playerItem:item)
-        p.isMuted = true
+        mute(p)
         p.automaticallyWaitsToMinimizeStalling = false
         p.playImmediately(atRate:1)
-        for _ in 0..<20 {
+        for i in 0..<60 where i < 20 || item.currentTime().seconds <= 0.5 {
             s.append(Data(count:hz*4/10));RunLoop.main.run(until:Date(timeIntervalSinceNow:0.1))
         }
         print(hz, item.status.rawValue,item.currentTime().seconds,s.size,s.delivered,s.requests.map { $0.dataRequest?.currentOffset ?? -1},item.error as Any)
@@ -109,11 +124,11 @@ let frames = (0..<125).reduce(0) { n,_ in n + DirectPlayer.padding(rate:48000,el
 precondition(frames == 120000)
 precondition(DirectPlayer.padding(rate:48000,elapsed:12,fraction:&fraction)==2400)
 let bridge = DirectPlayer()
-bridge.player.isMuted = true
+mute(bridge.player)
 bridge.prepare(48000)
-RunLoop.main.run(until: Date(timeIntervalSinceNow:2))
+_ = wait(8) { bridge.playing && healthyQueue.contains(bridge.bufferedMS) }
 print("Worker warmup", bridge.playing, bridge.bufferedMS)
-precondition(bridge.playing && bridge.bufferedMS < 850)
+precondition(bridge.playing && healthyQueue.contains(bridge.bufferedMS))
 let realMix = DirectMix(rate:48000,local:true,second:false)
 bridge.mix = realMix
 for _ in 0..<90 {
@@ -121,7 +136,7 @@ for _ in 0..<90 {
     RunLoop.main.run(until:Date(timeIntervalSinceNow:0.02))
 }
 print("Worker live", bridge.playing, bridge.bufferedMS)
-precondition(bridge.playing && bridge.bufferedMS < 850)
+precondition(bridge.playing && healthyQueue.contains(bridge.bufferedMS))
 precondition(bridge.outputPeak == 8191)
 bridge.stop()
 RunLoop.main.run(until:Date(timeIntervalSinceNow:0.2))
@@ -158,15 +173,15 @@ print("PASS: tap suppression policy and single delayed impulse")
 var watchdog = QueueGuard()
 precondition(watchdog.observe(ms:14540,now:1,fresh:true) == .wait)
 precondition(watchdog.observe(ms:14540,now:2,fresh:false) == .wait)
-for i in 3...5 {
-    precondition(watchdog.observe(ms:14540,now:Double(i),fresh:true) == (i==5 ? .restart : .wait))
+for i in 3...10 {
+    precondition(watchdog.observe(ms:14540,now:Double(i),fresh:true) == (i==10 ? .restart : .wait))
 }
-precondition(watchdog.observe(ms:2190,now:6,fresh:true) == .wait)
-for i in 7...9 {
-    precondition(watchdog.observe(ms:6200,now:Double(i),fresh:true) == (i==9 ? .disconnect : .wait))
+precondition(watchdog.observe(ms:4300,now:11,fresh:true) == .wait)
+for i in 12...19 {
+    precondition(watchdog.observe(ms:6200,now:Double(i),fresh:true) == (i==19 ? .disconnect : .wait))
 }
-for i in 72...74 {
-    precondition(watchdog.observe(ms:6500,now:Double(i),fresh:true) == (i==74 ? .restart : .wait))
+for i in 72...79 {
+    precondition(watchdog.observe(ms:6500,now:Double(i),fresh:true) == (i==79 ? .restart : .wait))
 }
 var drift = QueueEstimate()
 for value in [2180,2190,2185] { drift.observe(value,valid:true) }
@@ -194,13 +209,28 @@ for i in 0..<4000 { precondition(chunk[2*i] == as_sample(Float(i)/4096) && chunk
 free(q)
 print("PASS: wrapped PCM and WAV buffers")
 let restart = DirectPlayer()
-restart.player.isMuted = true
+mute(restart.player)
 restart.prepare(48000)
 RunLoop.main.run(until:Date(timeIntervalSinceNow:1.2))
 weak var oldItem = restart.player.currentItem
 restart.resetStream()
-RunLoop.main.run(until:Date(timeIntervalSinceNow:2.0))
-precondition(restart.playing && restart.bufferedMS < 900 && oldItem !== restart.player.currentItem)
+precondition(wait(8) { restart.playing && healthyQueue.contains(restart.bufferedMS) })
+precondition(oldItem !== restart.player.currentItem)
+
+// Halt the player behind AirSync's back, as macOS does over AirPlay. It must come back
+// quickly in the same stream, with the same queue, and not count as a rebuild.
+var rebuilds = 0
+restart.onStall = { rebuilds += 1 }
+for _ in 0..<2 {
+    let session = restart.epoch, item = restart.player.currentItem
+    restart.player.pause()
+    let halted = Date(), from = item!.currentTime().seconds
+    precondition(wait(5) { item!.currentTime().seconds > from + 0.1 })
+    print("Resumed after", Date().timeIntervalSince(halted))
+    RunLoop.main.run(until:Date(timeIntervalSinceNow:3))
+    precondition(healthyQueue.contains(restart.bufferedMS) && restart.epoch == session && restart.player.currentItem === item && rebuilds == 0)
+}
+print("PASS: halted player resumes in place and keeps its queue", restart.bufferedMS)
 restart.stop()
 RunLoop.main.run(until:Date(timeIntervalSinceNow:0.3))
 print("PASS: muted live player restart")
@@ -234,9 +264,37 @@ precondition(badResult == nil || badResult!.confidence < 6 || badResult!.spreadM
 print("PASS: music ducking and restoration, bounded chirps, weak train with one lost pulse, two misses rejected")
 
 var recovery = StallRecovery()
-precondition(recovery.canRetry(now:8))
-precondition(!recovery.canRetry(now:17))
-precondition(recovery.canRetry(now:69))
+for t in [8.0,17,26,35] { precondition(recovery.canRetry(now:t)) }
+precondition(!recovery.canRetry(now:44))
+precondition(recovery.canRetry(now:128) && !recovery.canRetry(now:129))
+
+var keeper = QueueKeeper()
+precondition((0..<9).allSatisfy { _ in keeper.correction(queue:2.3,moving:false) == 0 })
+precondition([2.3,2.3,2.3].map { keeper.correction(queue:$0,moving:true) }.last! == QueueKeeper.target-2.3)
+precondition([4.0,4.3,4.7,4.1].allSatisfy { keeper.correction(queue:$0,moving:true) == 0 })
+keeper.reset()
+precondition([9.3,9.3,9.3].map { keeper.correction(queue:$0,moving:true) }.last! == QueueKeeper.target-9.3)
+
+// The observed failure: a halt reported by the player at 435.7 s.
+var stall = StallWatch(now:100)
+precondition(stall.step(now:107) == .none && stall.step(now:108.1) == .restart)   // never started
+stall = StallWatch(now:100)
+precondition(stall.observe(435.70,sampled:101) && stall.step(now:101.5) == .none)
+stall.reportStall(now:102,confirmed:true)
+precondition(stall.step(now:102) == .kick && stall.step(now:102.5) == .none)
+precondition(!stall.observe(435.74,sampled:101.9) && stall.stalled)               // sampled before the halt
+precondition(!stall.observe(435.74,sampled:102.3) && !stall.observe(435.74,sampled:102.6) && stall.stalled)
+precondition(stall.step(now:104.9) == .none && stall.step(now:105) == .kick)
+precondition(stall.observe(436.10,sampled:105.4) && !stall.stalled && stall.step(now:105.5) == .none)
+precondition(stall.observe(440.9,sampled:109.9))
+stall.reportStall(now:110,confirmed:true)
+precondition(stall.step(now:115.9) != .restart && stall.step(now:116) == .restart)
+// A frozen playhead without a report, as while choosing a speaker.
+stall = StallWatch(now:200)
+precondition(stall.observe(5,sampled:201) && stall.step(now:201.9) == .none && stall.step(now:202) == .resume)
+stall.reportStall(now:202.5,confirmed:false)
+precondition(stall.step(now:208.9) != .restart && stall.step(now:209.1) == .restart)
+print("PASS: stall detection, retry pacing, queue correction")
 var starvation = InputGap()
 precondition(starvation.padding(received:0,elapsed:0.032,rate:48000)==0)
 precondition(starvation.padding(received:3072,elapsed:0.032,rate:48000)==0)
@@ -245,7 +303,7 @@ for _ in 0..<100 { totalPadding += starvation.padding(received:0,elapsed:0.032,r
 precondition(totalPadding == 153600)
 precondition(starvation.padding(received:1536,elapsed:0.032,rate:48000)==0)
 let pausePlayer = DirectPlayer()
-pausePlayer.player.isMuted = true
+mute(pausePlayer.player)
 var faults = 0
 pausePlayer.onFailure = { _ in faults += 1 }
 pausePlayer.onStall = { faults += 1 }
@@ -254,7 +312,7 @@ let pausedMix = DirectMix(rate:48000,local:true,second:false)
 pausePlayer.mix = pausedMix
 RunLoop.main.run(until:Date(timeIntervalSinceNow:18))
 print("After 18s without callbacks",pausePlayer.playing,pausePlayer.bufferedMS,faults)
-precondition(faults==0 && pausePlayer.playing && pausePlayer.bufferedMS < 1000)
+precondition(faults==0 && pausePlayer.playing && healthyQueue.contains(pausePlayer.bufferedMS))
 for _ in 0..<50 {
     for _ in 0..<960 { _ = pausedMix.send(0.25,0.25,0,0) }
     RunLoop.main.run(until:Date(timeIntervalSinceNow:0.02))
@@ -310,12 +368,12 @@ func checkDepth(_ depth: PCMDepth) throws {
 try checkDepth(.standard)
 try checkDepth(.high)
 let hiPlayer = DirectPlayer()
-hiPlayer.player.isMuted = true
+mute(hiPlayer.player)
 for rate in [44100,48000] {
     hiPlayer.prepare(rate,depth:.high)
-    RunLoop.main.run(until: Date(timeIntervalSinceNow:1.6))
+    _ = wait(8) { hiPlayer.playing && healthyQueue.contains(hiPlayer.bufferedMS) }
     print("24-bit muted player",rate,hiPlayer.playing,hiPlayer.bufferedMS,hiPlayer.player.currentItem?.error as Any)
-    precondition(hiPlayer.playing && hiPlayer.bufferedMS < 1000)
+    precondition(hiPlayer.playing && healthyQueue.contains(hiPlayer.bufferedMS))
     let hiMix = DirectMix(rate:Double(rate),local:true,second:false)
     hiPlayer.mix = hiMix
     for _ in 0..<60 {
@@ -325,8 +383,7 @@ for rate in [44100,48000] {
     precondition(hiPlayer.outputPeak == 1 && hiPlayer.playing)
     hiPlayer.mix = nil
     hiPlayer.resetStream()
-    RunLoop.main.run(until:Date(timeIntervalSinceNow:1.5))
-    precondition(hiPlayer.playing && hiPlayer.depth == .high && hiPlayer.bufferedMS < 1000)
+    precondition(wait(8) { hiPlayer.playing && healthyQueue.contains(hiPlayer.bufferedMS) } && hiPlayer.depth == .high)
 }
 hiPlayer.prepare(48000,depth:.standard)
 RunLoop.main.run(until:Date(timeIntervalSinceNow:1.5))

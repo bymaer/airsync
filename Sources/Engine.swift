@@ -282,7 +282,7 @@ final class Engine: ObservableObject {
         bridge.onStall = { [weak self] in
             guard let self, self.enabled, self.direct else { return }
             guard self.stallRecovery.canRetry(now:ProcessInfo.processInfo.systemUptime) else {
-                self.failDirect("AirPlay stalled twice. Check the speaker and reconnect.")
+                self.failDirect("AirPlay keeps stalling. Check the speaker and reconnect.")
                 return
             }
             self.recoverPlayer()

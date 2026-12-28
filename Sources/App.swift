@@ -373,7 +373,7 @@ private func showPanel(_ e: Engine) {
         let view = NSHostingView(rootView:MenuView(engine:e))
         w.contentView = view
         w.isReleasedWhenClosed = false
-        w.title = "AirSync 0.4.12"
+        w.title = "AirSync 0.4.13"
         w.setContentSize(view.fittingSize)
         w.center()
         previewWindow = w
