@@ -1,6 +1,9 @@
 import Foundation
 import CoreAudio
 import AudioToolbox
+import OSLog
+
+private let captureLog = Logger(subsystem:"io.github.bymaer.airsync", category:"capture")
 
 // MARK: - Real-time pieces
 
@@ -152,6 +155,10 @@ final class Engine: ObservableObject {
     private var autoPending = false
     private var queueGuard = QueueGuard()
     private var stallRecovery = StallRecovery()
+    private var signalMonitor = SignalMonitor()
+    private let captureLane = CaptureLane()
+    private var accessHint: DispatchWorkItem?
+    private var systemCapture: CaptureDevice?
     private var lastAppScan = -Double.infinity
     private var speakerID: AudioObjectID?
     private var lastSpeakerEdit = Date.distantPast
@@ -169,9 +176,9 @@ final class Engine: ObservableObject {
         autoPending = autoDelay
         estimated = false
     }
-    private func observeDelay() {
+    private func observeDelay(peak: Int) {
         guard !calibrating, !localOnly else { return }
-        estimate.observe(bufferMS, valid: bridge.playing && bridge.outputPeak > 0 &&
+        estimate.observe(bufferMS, valid: bridge.playing && !bridge.correcting && peak > 0 &&
             ProcessInfo.processInfo.systemUptime - bridge.sampleTime < 0.7)
         guard autoDelay, autoPending || estimated, estimate.stable != nil,
               let value = estimate.correction(current:delayMs, initial:autoPending, trim:profiles.trim(loadedUID,receiver)) else { return }
@@ -190,12 +197,10 @@ final class Engine: ObservableObject {
         reconnecting = true
         let token = UUID()
         switchID = token
-        sending = false
         teardown()
         resetEstimate()
         bufferMS = 0
         level = 0
-        streamInfo = ""
         status = "Ready"
         func settle(_ previous:String, _ attempts:Int) {
             DispatchQueue.main.asyncAfter(deadline:.now()+0.3) { [weak self] in
@@ -211,9 +216,7 @@ final class Engine: ObservableObject {
                 self.reconnecting = false
                 self.prepareDirect()
                 guard resume, self.enabled else { return }
-                self.sending = true
                 self.build()
-                if self.renderer == nil { self.sending = false }
             }
         }
         settle(localUID,9)
@@ -239,12 +242,12 @@ final class Engine: ObservableObject {
             refreshVolumes()
         }
     }
-    @Published var sending = false
+    @Published private(set) var directState = DirectState.idle
+    var sending: Bool { directState != .idle }
     private var volumeDevice: AudioObjectID?
     private let volumeQueue = DispatchQueue(label:"AirSync.volume")
     private var volumeWork: DispatchWorkItem?
     private var lastVolumeEdit = Date.distantPast
-    private(set) var streamInfo = ""
     private(set) var bufferMS = 0
     func loadDelay() {
         resetEstimate()
@@ -260,11 +263,14 @@ final class Engine: ObservableObject {
         } else {
             guard bridge.rate > 0 else { prepareDirect(); return }
             resetEstimate()
-            sending = true
             build()
-            if renderer == nil { sending = false }
         }
     }
+    func retryCapture() {
+        guard enabled, direct, !calibrating, !reconnecting, directState == .noSignal else { return }
+        rebuild()
+    }
+
     private func failDirect(_ reason: String) {
         enabled = false
         status = reason
@@ -314,7 +320,10 @@ final class Engine: ObservableObject {
         didSet { defaults.set(mirrorAll, forKey: direct ? "directAll" : "mirrorAll"); rebuild() }
     }
     @Published var routing: Routing {
-        didSet { routing.save(defaults, direct:direct); rebuild() }
+        didSet {
+            routing.save(defaults, direct:direct)
+            if !mirrorAll && !routing.sameOutputs(as:oldValue) { rebuild() }
+        }
     }
     var effective: Routing {
         var result = routing
@@ -348,9 +357,6 @@ final class Engine: ObservableObject {
     /// Release the audio device after this long without mirrored output, so the Mac can sleep.
     let idleAfter: TimeInterval = 30
 
-    private var taps: [AudioObjectID] = []
-    private var aggID = AudioObjectID(kAudioObjectUnknown)
-    private var procID: AudioDeviceIOProcID?
     private(set) var renderer: Renderer?
     private(set) var sampleRate: Double = 48000
     private var tappedKey = ""
@@ -359,7 +365,6 @@ final class Engine: ObservableObject {
     private var watchTimer: Timer?
     private var silentSince: Date?
     private var outputListener: AudioObjectPropertyListenerBlock?
-    private let ioQueue = DispatchQueue(label: "airsync.io", qos: .userInteractive)
     /// Calibration: extra process whose audio goes through its own delay line.
     private(set) var probeProcess: AudioObjectID?
     var probeDelayMs: Double = 0 { didSet { applyParams() } }
@@ -410,7 +415,7 @@ final class Engine: ObservableObject {
         if Date().timeIntervalSince(lastVolumeEdit) > 0.6 && macVolume != (volume ?? 0) { macVolume = volume ?? 0 }
         let selected = defaultOutputIsAirPlay()
         if airSelected != selected { airSelected = selected }
-        let air = direct ? (enabled ? playerSpeaker(bridge.player.audioOutputDeviceUniqueID) : nil) : (selected ? systemOutput() : nil)
+        let air = direct ? (enabled ? playerSpeaker(bridge.deviceUID) : nil) : (selected ? systemOutput() : nil)
         if speakerID != air {
             speakerWork?.cancel()
             speakerWork = nil
@@ -433,9 +438,9 @@ final class Engine: ObservableObject {
             self.speakerWork = nil
             guard self.enabled, self.direct, self.speakerID == id else { return }
             let v = self.homeVolume
-            let uid = self.bridge.player.audioOutputDeviceUniqueID
+            let player = self.bridge.player
             self.volumeQueue.async {
-                if playerSpeaker(uid) == id { setVolume(id,v) }
+                if playerSpeaker(player.audioOutputDeviceUniqueID) == id { setVolume(id,v) }
             }
         }
         speakerWork = work
@@ -477,7 +482,6 @@ final class Engine: ObservableObject {
         if direct && !sending { return }
         debug("rebuild")
         teardown(); build()
-        if direct && renderer == nil { sending = false }
     }
 
     private func start() {
@@ -516,19 +520,20 @@ final class Engine: ObservableObject {
         bridge.mix?.setDucking(false)
         resetEstimate()
         bufferMS = 0
-        streamInfo = "Buffering"
-        status = "Recovering AirPlay…"
+        if sending && !directState.startingCapture { directState = .recovering }
         bridge.resetStream()
     }
 
     private func tick() {
         guard enabled else { return }
         if direct {
-            guard !reconnecting else { return }
-            if activeUID != localUID || defaultOutputIsAirPlay() || Int(caGet(systemOutput(), kAudioDevicePropertyNominalSampleRate, Double(0))) != bridge.rate { followOutput(); return }
+            guard !reconnecting, !directState.startingCapture else { return }
+            let hz = caGet(systemOutput(), kAudioDevicePropertyNominalSampleRate, Double(0))
+            guard activeUID == localUID, !defaultOutputIsAirPlay(), (8000...192000).contains(hz),
+                  Int(hz) == bridge.rate else { followOutput(); return }
             let now = ProcessInfo.processInfo.systemUptime
             if bufferMS != bridge.bufferedMS { bufferMS = bridge.bufferedMS }
-            switch queueGuard.observe(ms:bufferMS,now:now,fresh:sending && !calibrating && now-bridge.sampleTime < 0.8) {
+            switch queueGuard.observe(ms:bufferMS,now:now,fresh:renderer != nil && !calibrating && now-bridge.sampleTime < 0.8) {
             case .restart:
                 recoverPlayer()
                 return
@@ -537,20 +542,7 @@ final class Engine: ObservableObject {
                 return
             case .wait: break
             }
-            if status == "Recovering AirPlay…", bridge.playing, (1...5800).contains(bufferMS) { status = "Ready" }
-            let db = bridge.outputPeak == 0 ? "Silent" : "\(Int(20*log10(Double(bridge.outputPeak)/bridge.depth.scale))) dBFS"
-            let info = (bridge.playing ? "Playing" : "Buffering") + " · " + db
-            if streamInfo != info { streamInfo = info }
-            guard sending else { return }
-            observeDelay()
-            let signal: Float = (renderer?.mirror.takePeak() ?? 0) > 0.00001 ? 1 : 0
-            if level != signal { level = signal }
-            if !calibrating && now-lastAppScan >= (tapsByBundle ? 4.5 : 0.5) {
-                lastAppScan = now
-                let procs = audioProcesses()
-                learnHelpers(procs)
-                if tapKey(procs) != tappedKey { rebuild() }
-            }
+            if let renderer { checkDirect(renderer, now:now) }
             return
         }
         level = renderer?.mirror.takePeak() ?? 0
@@ -579,6 +571,40 @@ final class Engine: ObservableObject {
         if tapKey(procs) != tappedKey { rebuild() }
     }
 
+    private func checkDirect(_ renderer: Renderer, now: Double) {
+        let input = renderer.mirror.takePeak()
+        let output = bridge.takeOutputPeak()
+        observeDelay(peak:output)
+        let rules = effective
+        let single = !localOnly && rules.fallback == .local
+            && rules.members(.both).count == 1 && rules.members(.remote).isEmpty
+        let ready = bridge.playing && now - bridge.sampleTime < 0.8
+        let silent = ready && input == 0 && output == 0
+        var running = false
+        if !calibrating && (silent || now-lastAppScan >= (tapsByBundle ? 4.5 : 0.5)) {
+            lastAppScan = now
+            let procs = audioProcesses()
+            learnHelpers(procs)
+            if tapKey(procs) != tappedKey { rebuild(); return }
+            running = procs.contains { $0.playing && rules.route($0.appID) != .local }
+        }
+        let observation = signalMonitor.update(now:now, input:input, output:output,
+            scale:bridge.depth.scale, ready:ready && !calibrating,
+            recovering:bridge.correcting || (ready && bufferMS > 5800),
+            running:running, canRepair:single)
+        if observation.repair {
+            captureLog.notice("Active source, silent input for 6s. Reattaching tap, queue=\(self.bufferMS)ms")
+            teardown(keepMonitor:true)
+            build()
+            return
+        }
+        if directState != observation.state {
+            if observation.state == .noSignal { captureLog.notice("No input while source reports active output") }
+            if directState == .noSignal && observation.state.hasAudio { captureLog.notice("Input restored") }
+            directState = observation.state
+        }
+    }
+
     private func stop() {
         switchID = UUID()
         queueGuard = QueueGuard()
@@ -597,7 +623,6 @@ final class Engine: ObservableObject {
             AudioObjectRemovePropertyListenerBlock(systemObject, &addr, .main, block)
             outputListener = nil
         }
-        sending = false
         teardown()
         bufferMS = 0
         bridge.stop()
@@ -609,24 +634,6 @@ final class Engine: ObservableObject {
     func setProbe(_ process: AudioObjectID?) {
         probeProcess = process
         rebuild()
-    }
-
-    // The tap owns the selected app's output until teardown destroys it.
-    // Avoid reintroducing dry audio during a route change or a brief IO gap.
-    static func playbackPolicy(muted: Bool) -> CATapMuteBehavior {
-        muted ? .muted : .unmuted
-    }
-
-    private func makeTap(_ d: CATapDescription, _ name: String, muted: Bool) -> String? {
-        d.uuid = UUID()
-        d.muteBehavior = Self.playbackPolicy(muted: muted)
-        d.isPrivate = true
-        d.name = name
-        var id = AudioObjectID(kAudioObjectUnknown)
-        let err = AudioHardwareCreateProcessTap(d, &id)
-        guard err == noErr else { status = "Tap error \(err)"; return nil }
-        taps.append(id)
-        return d.uuid.uuidString
     }
 
     // MARK: What to tap
@@ -703,75 +710,77 @@ final class Engine: ObservableObject {
         }
         localOnly = both == nil
 
-        func entry(_ uid: String) -> [String: Any] {
-            [kAudioSubTapDriftCompensationKey: true, kAudioSubTapUIDKey: uid]
-        }
-        // Tap order defines input channel order: mirrored, [probe], [others].
-        guard let mirrorUID = makeTap(first, "AirSync primary", muted: direct || localOnly)
-        else { teardown(); return }
-        var tapList = [entry(mirrorUID)]
-        if let probe = probeProcess {
-            guard let uid = makeTap(CATapDescription(stereoMixdownOfProcesses: [probe]),
-                                    "AirSync probe", muted: false) else { teardown(); return }
-            tapList.append(entry(uid))
-        }
-        let others = !localOnly && secondary != nil
-        if let secondary, others {
-            guard let uid = makeTap(secondary, "AirSync others", muted: true)
-            else { teardown(); return }
-            tapList.append(entry(uid))
+        let otherDelay = !direct && othersSync ? max(0, (airplayReportedLatency() ?? 0) - macLatency) : 0
+        let plan = CapturePlan(primary:first, secondary:localOnly ? nil : secondary,
+                               probe:probeProcess, outputUID:direct ? activeUID : localUID,
+                               directRate:direct ? bridge.rate : nil, solo:localOnly,
+                               delayMS:!direct && localOnly ? otherDelay * 1000 : delayMs,
+                               probeDelayMS:probeDelayMs, otherDelay:otherDelay)
+        let device = CaptureDevice()
+        if !direct {
+            // System calibration expects the probe line immediately after setProbe.
+            do {
+                let output = try device.open(plan)
+                systemCapture = device
+                attach(output)
+            } catch { captureFailed(error) }
+            return
         }
 
-        let outputUID = direct ? activeUID : localUID
-        let desc: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "AirSync",
-            kAudioAggregateDeviceUIDKey: "airsync-" + UUID().uuidString,
-            kAudioAggregateDeviceMainSubDeviceKey: outputUID,
-            kAudioAggregateDeviceIsPrivateKey: true,
-            kAudioAggregateDeviceIsStackedKey: false,
-            kAudioAggregateDeviceTapAutoStartKey: true,
-            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: outputUID]],
-            kAudioAggregateDeviceTapListKey: tapList,
-        ]
-        var err = AudioHardwareCreateAggregateDevice(desc as CFDictionary, &aggID)
-        guard err == noErr else { status = "Aggregate error \(err)"; teardown(); return }
+        status = "Ready"
+        directState = .starting
+        let hint = DispatchWorkItem { [weak self] in
+            guard let self, self.directState == .starting else { return }
+            self.directState = .access
+        }
+        accessHint = hint
+        DispatchQueue.main.asyncAfter(deadline:.now()+2,execute:hint)
+        captureLane.start(open:{ try device.open(plan) },close:device.close) { [weak self] result in
+            guard let self else { return }
+            self.accessHint?.cancel()
+            self.accessHint = nil
+            guard self.enabled, self.direct, self.directState.startingCapture else { return }
+            let hz = caGet(systemOutput(), kAudioDevicePropertyNominalSampleRate, Double(0))
+            guard self.localUID == plan.outputUID, !defaultOutputIsAirPlay(),
+                  (8000...192000).contains(hz), Int(hz) == self.bridge.rate else {
+                self.followOutput()
+                return
+            }
+            switch result {
+            case .success(let output): self.attach(output)
+            case .failure(let error): self.captureFailed(error)
+            }
+        }
+    }
 
-        sampleRate = caGet(aggID, kAudioDevicePropertyNominalSampleRate, Float64(48000))
-        guard (8000...192000).contains(sampleRate) else { status = "Unsupported output rate"; teardown(); return }
-        let r = Renderer(sampleRate: sampleRate, probe: probeProcess != nil, others: !direct && others)
+    private func attach(_ output: CaptureDevice.Output) {
+        renderer = output.renderer
+        sampleRate = output.rate
         if direct {
-            guard Int(sampleRate) == bridge.rate else { status = "Sample rate changed. Reconnect AirPlay."; teardown(); return }
-            let mix = DirectMix(rate:sampleRate,local:both != nil,second:others)
-            r.directMix = mix
-            bridge.mix = mix
+            bridge.mix = output.renderer.directMix
+            directState = .waiting
+            captureLog.notice("Capture started at \(self.sampleRate) Hz")
         }
-        renderer = r
         applyParams()
-
-        err = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, ioQueue) { _, inData, _, outData, _ in
-            r.render(inData, outData)
-        }
-        guard err == noErr, let procID else { status = "IOProc error \(err)"; teardown(); return }
-        err = AudioDeviceStart(aggID, procID)
-        guard err == noErr else { status = "Start error \(err)"; teardown(); return }
-
         silentSince = nil
         status = localOnly ? (direct ? "AirPlay only" : "Mac only") : "Ready"
     }
 
-    private func teardown() {
+    private func captureFailed(_ error: Error) {
+        teardown()
+        status = (error as? CaptureError)?.message ?? error.localizedDescription
+        captureLog.error("Capture failed: \(self.status, privacy:.public)")
+    }
+
+    private func teardown(keepMonitor: Bool = false) {
+        accessHint?.cancel()
+        accessHint = nil
+        captureLane.stop()
+        systemCapture?.close()
+        systemCapture = nil
+        if !keepMonitor { signalMonitor = SignalMonitor() }
         bridge.mix = nil
-        if aggID != kAudioObjectUnknown {
-            if let procID {
-                AudioDeviceStop(aggID, procID)
-                AudioDeviceDestroyIOProcID(aggID, procID)
-            }
-            AudioHardwareDestroyAggregateDevice(aggID)
-        }
-        for t in taps { AudioHardwareDestroyProcessTap(t) }
-        taps = []
-        procID = nil
-        aggID = AudioObjectID(kAudioObjectUnknown)
         renderer = nil
+        if sending { directState = .idle }
     }
 }

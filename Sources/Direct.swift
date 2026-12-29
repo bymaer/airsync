@@ -106,12 +106,22 @@ final class DirectPlayer {
     private var skip = 0      // input frames still to drop
     private var stallObserver: NSObjectProtocol?
     private var checking = false
+    private var retryInFlight = false
     private var currentItem: AVPlayerItem?
     private var lastFeed = 0.0
     private var fraction = 0.0
     private var peak = 0
     private(set) var sampleTime = 0.0
     private(set) var outputPeak = 0
+    // Keep the entire UI interval. A quiet final 320 ms must not hide a
+    // signal that arrived earlier in the same interval.
+    private var intervalPeak = 0
+    func takeOutputPeak() -> Int {
+        defer { intervalPeak = 0 }
+        return intervalPeak
+    }
+    private(set) var correcting = false
+    private(set) var deviceUID: String?
     private var stream: Stream?
     private var timer: DispatchSourceTimer?
     private var pcm = [UInt8](repeating:0,count:16384*6)
@@ -131,8 +141,9 @@ final class DirectPlayer {
     private(set) var playing = false
     var mix: DirectMix? {
         didSet {
+            intervalPeak = 0
             let next = mix
-            worker.async { self.currentMix = next; self.bass = ASBass() }
+            worker.async { self.currentMix = next; self.bass = ASBass(); self.peak = 0; self.idle = InputGap() }
         }
     }
     var onFailure: ((String) -> Void)?
@@ -152,7 +163,7 @@ final class DirectPlayer {
         let token = epoch
         playing = false
         sampleTime = 0
-        outputPeak = 0
+        outputPeak = 0; intervalPeak = 0; correcting = false
         bufferedMS = 0
         worker.async {
             self.timer?.cancel()
@@ -176,10 +187,11 @@ final class DirectPlayer {
         s.writePCM(nil,count:Int(Double(hz)*QueueKeeper.prefill)*format.frameBytes)
         let item = AVPlayerItem(asset:s.asset)
         currentItem = item
+        retryInFlight = false
         checking = false
         peak = 0
         fraction = 0
-        item.preferredForwardBufferDuration = 0.5
+        item.preferredForwardBufferDuration = QueueKeeper.readAhead
         player.allowsExternalPlayback = true
         player.automaticallyWaitsToMinimizeStalling = false
         player.replaceCurrentItem(with:item)
@@ -221,8 +233,17 @@ final class DirectPlayer {
         case .none: return true
         case .restart: return false
         case .resume, .kick:
+            // AVPlayer can block for seconds during a route stall. Do not
+            // queue more pause/play commands behind a blocked one.
+            guard !retryInFlight else { return true }
+            retryInFlight = true
             streamLog.notice("resuming player, \(action == .kick ? "pause and play" : "play", privacy:.public)")
             transport.async {
+                defer {
+                    self.worker.async {
+                        if self.currentItem === item { self.retryInFlight = false }
+                    }
+                }
                 guard self.player.currentItem === item else { return }
                 if action == .kick { self.player.pause() }
                 self.player.playImmediately(atRate:1)
@@ -291,6 +312,7 @@ final class DirectPlayer {
         monitor.async {
             let time = item.currentTime().seconds
             let sampled = ProcessInfo.processInfo.systemUptime
+            let uid = self.player.audioOutputDeviceUniqueID
             let failed = item.status == .failed || self.player.status == .failed
             let message = item.error?.localizedDescription
             let active = self.player.timeControlStatus == .playing
@@ -299,7 +321,12 @@ final class DirectPlayer {
                 guard self.currentItem === item else { return }
                 self.checking = false
                 if failed { self.fail(message ?? "AirPlay interrupted. Reconnect.",token); return }
-                if halted { self.watch.reportStall(now:sampled,confirmed:false) }
+                if halted {
+                    self.watch.reportStall(now:sampled,confirmed:false)
+                    // Resume as soon as the monitor sees rate zero, without
+                    // waiting for another feed poll or the late notification.
+                    self.push(item)
+                }
                 let moving = self.watch.observe(time,sampled:sampled)
                 let queue = Double(s.end-44)/Double(s.bytesPerSecond)-self.watch.position
                 let ms = Int(max(0,queue)*1000)
@@ -311,12 +338,16 @@ final class DirectPlayer {
                     if fix > 0 { s.writePCM(nil,count:Int(fix*Double(s.rate))*s.depth.frameBytes) }
                     if fix < 0 { self.skip = Int(-fix*Double(s.rate)) }
                 }
+                let draining = self.skip > 0
                 let level = self.peak
                 self.peak = 0
                 DispatchQueue.main.async {
                     guard self.epoch == token else { return }
                     self.bufferedMS = ms
                     self.sampleTime = sampled
+                    self.deviceUID = uid
+                    self.correcting = draining
+                    self.intervalPeak = max(self.intervalPeak,level)
                     self.outputPeak = level
                     self.playing = active
                 }
@@ -327,6 +358,7 @@ final class DirectPlayer {
     func stop() {
         epoch = UUID()
         mix = nil
+        deviceUID = nil; intervalPeak = 0; correcting = false
         outputPeak = 0; rate = 0; playing = false; bufferedMS = 0
         worker.async {
             self.observeStalls(nil)

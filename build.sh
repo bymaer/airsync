@@ -19,7 +19,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>AirSync</string>
   <key>CFBundleExecutable</key><string>AirSync</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.4.13</string>
+  <key>CFBundleShortVersionString</key><string>0.4.16</string>
   <key>LSMinimumSystemVersion</key><string>14.2</string>
   <key>LSUIElement</key><true/>
   <key>NSAudioCaptureUsageDescription</key><string>AirSync captures selected apps to play their audio on your local output and chosen AirPlay speaker. No audio is saved.</string>

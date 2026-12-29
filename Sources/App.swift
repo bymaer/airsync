@@ -26,7 +26,6 @@ struct MenuView: View {
     @State private var sliding = false
     @State private var location = PanelLocation()
     @State private var displayedQueue = 0
-    @State private var displayedInfo = ""
 
     private var synced: Bool { engine.status.hasPrefix("In sync") }
     private var active: Bool { engine.enabled && engine.renderer != nil && !engine.calibrating }
@@ -35,11 +34,24 @@ struct MenuView: View {
         if engine.reconnecting { return "Switching…" }
         if engine.status == "Waiting for audio" && engine.routing.fallback == .remote && engine.routing.overrides.isEmpty { return "AirPlay only" }
         if engine.calibrating { return "Listening…" }
+        if engine.direct {
+            if !engine.sending && engine.status != "Ready" { return "Check setup" }
+            return synced && engine.directState.hasAudio ? "In sync" : engine.directState.title
+        }
         if synced { return "In sync" }
-        if engine.direct { return engine.sending ? (engine.level > 0.00001 ? "Capturing" : "Waiting") : "Ready" }
         if !engine.airSelected { return "No AirPlay" }
         if !active { return "Waiting" }
         return engine.level > 0.001 ? "Playing" : "Ready"
+    }
+
+    private var indicator: Color {
+        if !active { return .secondary }
+        if !engine.direct { return engine.level > 0.001 ? .green : .secondary }
+        switch engine.directState {
+        case .receiving: return .green
+        case .noSignal, .checking, .recovering: return .orange
+        default: return .secondary
+        }
     }
 
     var body: some View {
@@ -48,16 +60,20 @@ struct MenuView: View {
                 Text("AirSync").font(.system(size: 19, weight: .bold))
                 Spacer()
                 HStack(spacing: 6) {
-                    Circle().frame(width: 7, height: 7)
+                    if engine.directState.startingCapture || engine.reconnecting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Circle().fill(indicator).frame(width: 7, height: 7)
+                    }
                     Text(state).font(.system(size: 13, weight: .medium))
-                }.foregroundStyle(active ? Color.green : Color.secondary)
+                }.accessibilityElement(children:.combine)
                 Toggle("Enable AirSync", isOn: $engine.enabled).labelsHidden().toggleStyle(.switch).tint(.blue)
             }
             if !engine.direct && engine.enabled && !engine.airSelected {
                 Button("Choose an AirPlay speaker in Sound…") {
                     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension")!)
                 }.buttonStyle(.link)
-            } else if !["Off", "Ready", "In sync", "Mac only"].contains(engine.status) {
+            } else if !["Off", "Ready", "In sync", "Mac only", "AirPlay only"].contains(engine.status) {
                 Text(engine.status).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             volume(localSymbol, engine.localName, engine.hasLocalVolume, { engine.macVolume }, engine.setMacVolume)
@@ -81,7 +97,7 @@ struct MenuView: View {
                 }
                 .help("Play short test chirps and listen with the microphone to align both speakers.")
             Divider()
-            routing.disabled(engine.calibrating)
+            routing.disabled(engine.calibrating || engine.directState.startingCapture)
             Divider()
             HStack {
                 Button {
@@ -90,14 +106,18 @@ struct MenuView: View {
                 } label: { Label("Settings…", systemImage: "gearshape") }
                 .keyboardShortcut(",")
                 Spacer()
-                Button { showPanel(engine) } label: { Image(systemName:"macwindow") }.help("Open in window")
+                Button { showPanel(engine) } label: { Image(systemName:"macwindow") }
+                    .help("Open in window").accessibilityLabel("Open in window")
                 Button("Quit AirSync") { engine.enabled = false; NSApp.terminate(nil) }.keyboardShortcut("q")
             }.buttonStyle(.plain)
         }
         .padding(17).frame(width: 374)
         .background(PanelAnchor(location:location).allowsHitTesting(false))
         .onAppear { engine.devices = outputDevices(); refresh() }
-        .onChange(of:engine.sending) { _,_ in refresh() }
+        .onChange(of:engine.directState.startingCapture) { _,starting in
+            if starting { displayedQueue = 0 }
+            else if engine.sending { refresh() }
+        }
         .onReceive(Timer.publish(every: 3, on: .main, in: .common).autoconnect()) { _ in if location.visible { refresh() } }
     }
 
@@ -107,22 +127,36 @@ struct MenuView: View {
         return name.contains("mac") ? "laptopcomputer" : "hifispeaker.2"
     }
 
+    private var inputHint: String {
+        guard engine.directState == .waiting else { return engine.directState.detail }
+        let rules = engine.effective
+        if rules.fallback == .local {
+            let sources = rules.overrides.filter { $0.value != .local }
+            if sources.count == 1, let id = sources.first?.key,
+               let app = engine.apps.first(where:{ $0.id == id }), app.name.count <= 30 {
+                return "Play audio in " + app.name + "."
+            }
+        }
+        return "Play audio in an app set to AirPlay."
+    }
+
     private var speakerControls: some View {
         VStack(spacing: 9) {
             HStack(spacing: 9) {
                 AirPicker(player: engine.bridge.player)
                     .frame(width: 38, height: 36)
-                    .disabled(!engine.enabled || engine.reconnecting || engine.calibrating)
+                    .disabled(!engine.enabled || engine.reconnecting || engine.calibrating || engine.directState.startingCapture)
                     .accessibilityLabel("AirPlay speaker and volume")
                     .help("Use the slider next to your selected speaker. Stop sending before switching speakers.")
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(engine.hasAirPlay ? "AirPlay" : "AirPlay volume").fontWeight(.semibold)
-                    Text(engine.enabled ? "← Choose speaker & volume" : "Turn on AirSync to connect")
+                    Text("AirPlay").fontWeight(.semibold)
+                    Text(!engine.enabled ? "Turn on AirSync first" : engine.sending ? "Check speaker & volume" : "Select a speaker, then Send")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
-                Button(engine.sending ? "Stop" : "Send") { engine.toggleSend() }
+                Button(engine.directState.startingCapture ? "Cancel" : engine.sending ? "Stop" : "Send") { engine.toggleSend() }
                     .buttonStyle(.borderedProminent)
+                    .help(engine.sending ? "Disconnect and return audio to macOS" : "Send the selected apps to the checked AirPlay speaker")
                     .disabled(!engine.enabled || engine.reconnecting || engine.calibrating)
             }
             if engine.hasAirPlay {
@@ -141,12 +175,27 @@ struct MenuView: View {
                 .help("Boost low frequencies on the AirPlay copy only. Peaks are limited automatically.")
             if engine.sending {
                 Divider()
-                HStack {
-                    Text(engine.calibrating ? "Calibration" : engine.formatLabel)
-                        .help("Stereo PCM supplied to the player after Bass Boost. AirPlay may convert it.")
-                    Spacer()
-                    Text(displayedInfo).monospacedDigit()
-                }.font(.caption).foregroundStyle(.secondary)
+                HStack(spacing:8) {
+                    if engine.calibrating {
+                        Text("Calibration in progress")
+                    } else if engine.directState.hasAudio {
+                        Text(engine.formatLabel)
+                            .help("Stereo PCM supplied to the player. AirPlay may convert it.")
+                        Spacer()
+                        Text(engine.directState.detail).monospacedDigit()
+                            .help("Peak at the player input. Check speaker selection in the AirPlay menu.")
+                    } else {
+                        Text(inputHint)
+                            .frame(maxWidth:.infinity,alignment:.leading)
+                            .fixedSize(horizontal:false,vertical:true)
+                        if engine.directState == .noSignal {
+                            Button("Retry") { engine.retryCapture() }
+                                .accessibilityLabel("Retry audio capture")
+                                .help("Reconnect the selected apps without restarting the AirPlay player")
+                                .controlSize(.small)
+                        }
+                    }
+                }.font(.caption).foregroundStyle(.secondary).frame(minHeight:26)
             }
         }
         .padding(11)
@@ -168,7 +217,7 @@ struct MenuView: View {
                 Button("−250 ms") { engine.delayMs = max(0,engine.delayMs - 250) }
                     .help("Use if the Mac plays late")
                 Spacer()
-                if engine.sending {
+                if engine.sending && !engine.directState.startingCapture && displayedQueue > 0 {
                     Text(verbatim:String(format:"Queue %.2f s",Double(displayedQueue)/1000)).font(.caption).foregroundStyle(.secondary)
                         .help("Player queue only. Speaker latency is separate.")
                 }
@@ -180,9 +229,8 @@ struct MenuView: View {
     }
 
     private func refresh() {
-        guard !sliding else { return }
+        guard !sliding, !engine.directState.startingCapture else { return }
         if displayedQueue != engine.bufferMS { displayedQueue = engine.bufferMS }
-        if displayedInfo != engine.streamInfo { displayedInfo = engine.streamInfo }
         engine.refreshVolumes()
         engine.refreshApps()
     }
@@ -373,7 +421,7 @@ private func showPanel(_ e: Engine) {
         let view = NSHostingView(rootView:MenuView(engine:e))
         w.contentView = view
         w.isReleasedWhenClosed = false
-        w.title = "AirSync 0.4.13"
+        w.title = "AirSync " + (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "")
         w.setContentSize(view.fittingSize)
         w.center()
         previewWindow = w

@@ -39,6 +39,15 @@ direct.overrides["radio"] = .remote
 direct.save(prefs,direct:true)
 precondition(Routing(prefs,direct:true).route("radio") == .remote)
 precondition(Routing(prefs).overrides["radio"] == nil)
+var explicit = direct
+explicit.overrides["unchanged"] = direct.fallback
+precondition(explicit.sameOutputs(as:direct) && direct.sameOutputs(as:explicit))
+explicit.overrides["unchanged"] = .remote
+precondition(!explicit.sameOutputs(as:direct) && !direct.sameOutputs(as:explicit))
+explicit = direct
+explicit.fallback = .remote
+precondition(!explicit.sameOutputs(as:direct))
+print("PASS: redundant routing preferences preserve the active delay line")
 let profiles = DelayProfiles(defaults:prefs)
 precondition(profiles.value("A","Home") == 1942)
 profiles.save(2201,"A","Home")
@@ -106,7 +115,7 @@ let healthyQueue = 3700...4900   // ms, QueueKeeper's band plus measurement nois
         let s = Stream(rate:hz)
         s.append(Data(count:hz*2))
         let item = AVPlayerItem(asset:s.asset)
-        item.preferredForwardBufferDuration = 0.5
+        item.preferredForwardBufferDuration = QueueKeeper.readAhead
         let p = AVPlayer(playerItem:item)
         mute(p)
         p.automaticallyWaitsToMinimizeStalling = false
@@ -166,9 +175,16 @@ for hz in [44100,48000,96000] {
 }
 print("PASS: fixed unity gain from first frame on both channels")
 
-precondition(Engine.playbackPolicy(muted:true) == .muted)
-precondition(Engine.playbackPolicy(muted:false) == .unmuted)
-print("PASS: tap suppression policy and single delayed impulse")
+func tapPolicy(direct:Bool, solo:Bool) -> CATapMuteBehavior {
+    CapturePlan(primary:CATapDescription(stereoMixdownOfProcesses: []), secondary:nil,
+                probe:nil, outputUID:"test", directRate:direct ? 48000 : nil, solo:solo,
+                delayMS:0, probeDelayMS:0, otherDelay:0).primaryPolicy
+}
+precondition(tapPolicy(direct:true,solo:false) == .mutedWhenTapped)
+precondition(tapPolicy(direct:true,solo:true) == .muted)
+precondition(tapPolicy(direct:false,solo:true) == .muted)
+precondition(tapPolicy(direct:false,solo:false) == .unmuted)
+print("PASS: Mac monitor stays audible until read, remote-only remains muted")
 
 var watchdog = QueueGuard()
 precondition(watchdog.observe(ms:14540,now:1,fresh:true) == .wait)
@@ -212,6 +228,7 @@ let restart = DirectPlayer()
 mute(restart.player)
 restart.prepare(48000)
 RunLoop.main.run(until:Date(timeIntervalSinceNow:1.2))
+precondition(restart.player.currentItem?.preferredForwardBufferDuration == QueueKeeper.readAhead)
 weak var oldItem = restart.player.currentItem
 restart.resetStream()
 precondition(wait(8) { restart.playing && healthyQueue.contains(restart.bufferedMS) })
@@ -293,6 +310,9 @@ precondition(stall.step(now:115.9) != .restart && stall.step(now:116) == .restar
 stall = StallWatch(now:200)
 precondition(stall.observe(5,sampled:201) && stall.step(now:201.9) == .none && stall.step(now:202) == .resume)
 stall.reportStall(now:202.5,confirmed:false)
+precondition(stall.step(now:202.51) == .none && stall.step(now:205) == .kick)
+stall.reportStall(now:205.3,confirmed:false)
+precondition(stall.step(now:205.32) == .none)
 precondition(stall.step(now:208.9) != .restart && stall.step(now:209.1) == .restart)
 print("PASS: stall detection, retry pacing, queue correction")
 var starvation = InputGap()
@@ -441,3 +461,92 @@ do {
     precondition(peak==32767 && state.amount==0 && state.reduction==0)
     print("PASS: restore unity at sustained full scale")
 }
+
+var capture = CaptureWatch()
+func repair(_ t:Int,_ peak:Float = 0, running:Bool = true, ready:Bool = true) -> Bool {
+    capture.observe(now:Double(t), peak:peak, running:running, ready:ready)
+}
+for t in 0..<20 { precondition(!repair(t)) } // startup silence
+for t in 20..<25 { precondition(!repair(t,0.2)) }
+for t in 25..<45 { precondition(!repair(t,running:false)) } // paused source
+for t in 45..<55 { precondition(!repair(t,0.000001)) } // quiet, not digital zero
+for t in 55..<60 { precondition(!repair(t)) }
+precondition(!repair(60,0.1))
+for t in 61..<70 { precondition(!repair(t,ready:false)) } // calibration or player stall
+for t in 70..<76 { precondition(!repair(t)) }
+precondition(repair(76))
+for t in 77..<165 { precondition(!repair(t)) } // no restart loop
+for t in 165..<170 { precondition(!repair(t,0.4)) }
+for t in 170..<176 { precondition(!repair(t)) }
+precondition(!repair(200)) // no elapsed time inferred across a suspended timer
+for t in 201..<206 { precondition(!repair(t)) }
+precondition(repair(206))
+for t in 207..<211 { precondition(!repair(t,0.3)) }
+for t in 211..<230 { precondition(!repair(t)) } // rate limit
+print("PASS: lost capture recovery, pause, quiet input, cooldown and rearming")
+
+// Deliver a late permission response after Stop and another Send.
+// A simulated audio device records lifecycle events on the serial worker.
+func delayedStartTest() {
+    let lane = CaptureLane()
+    let entered = DispatchSemaphore(value:0)
+    let release = DispatchSemaphore(value:0)
+    let finished = DispatchSemaphore(value:0)
+    var events = [String]()
+    var delivered = [String]()
+    func fake() -> CaptureDevice.Output {
+        CaptureDevice.Output(renderer: Renderer(sampleRate:48000,probe:false,others:false), rate:48000)
+    }
+    lane.start(open:{
+        precondition(!Thread.isMainThread)
+        entered.signal()
+        precondition(release.wait(timeout:.now()+4) == .success)
+        events.append("first")
+        return fake()
+    },close:{ events.append("close1") },complete:{ _ in delivered.append("stale") })
+    precondition(entered.wait(timeout:.now()+2) == .success)
+    lane.stop()
+    lane.start(open:{ events.append("second"); return fake() },
+               close:{ events.append("close2"); finished.signal() },
+               complete:{ r in
+                   precondition(Thread.isMainThread && (try? r.get().rate) == 48000)
+                   delivered.append("current")
+               })
+    release.signal()
+    precondition(wait(3) { delivered.contains("current") })
+    lane.stop()
+    lane.stop()
+    precondition(finished.wait(timeout:.now()+2) == .success)
+    precondition(delivered == ["current"] && events == ["first","close1","second","close2"])
+    var failed = false
+    lane.start(open:{ throw CaptureError("simulated failure") },close:{},
+               complete:{ result in if case .failure = result { failed = true } })
+    precondition(wait(2) { failed })
+    lane.stop()
+}
+delayedStartTest()
+print("PASS: nonblocking start, Stop during permission, ordered restart and error delivery")
+
+var monitor = SignalMonitor()
+func signal(_ t:Int, _ level:Int, _ playing:Bool = true, _ draining:Bool = false, _ active:Bool = true, _ repairable:Bool = true) -> (state:DirectState,repair:Bool) {
+    monitor.update(now:Double(t),input:Float(level)/32768,output:level,scale:32768,
+                   ready:playing,recovering:draining,running:active,canRepair:repairable)
+}
+for t in 0..<4 { precondition(signal(t,16384).state == .receiving(-6)) }
+precondition(signal(4,0,false).state == .buffering)
+precondition(signal(5,16384,true,true).state == .recovering)
+for t in 6..<10 { precondition(signal(t,16384).state.hasAudio) }
+for t in 10..<20 { precondition(signal(t,0,true,false,false).state == .waiting) }
+for t in 20..<26 { precondition(!signal(t,0).repair) }
+precondition(signal(26,0).repair)
+for t in 27..<50 {
+    let sample = signal(t,0)
+    precondition(sample.state == .noSignal && !sample.repair && !sample.state.hasAudio)
+}
+precondition(signal(50,8192).state == .receiving(-12))
+monitor = SignalMonitor()
+for t in 0..<10 { precondition(!signal(t,0).repair) }
+precondition(signal(10,0).state == .noSignal)
+for t in 11..<20 { precondition(signal(t,16384).state.hasAudio) }
+for t in 20..<40 { precondition(!signal(t,0,true,false,true,false).repair) }
+print("PASS: capture states, paused source, one recovery, manual fallback, multi-route safety")

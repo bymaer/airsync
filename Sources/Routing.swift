@@ -44,6 +44,14 @@ struct Routing {
 
     func route(_ id: String) -> Route { overrides[id] ?? fallback }
 
+    /// An explicit choice equal to the fallback is saved for future changes,
+    /// but it must not flush the current delay line.
+    func sameOutputs(as other: Routing) -> Bool {
+        fallback == other.fallback &&
+        overrides.allSatisfy { other.route($0.key) == $0.value } &&
+        other.overrides.allSatisfy { route($0.key) == $0.value }
+    }
+
     // Global taps exclude exceptions. Selective taps include only matching apps.
     func members(_ route: Route) -> Set<String> {
         Set(overrides.compactMap { ($0.value == route) != (fallback == route) ? $0.key : nil })
